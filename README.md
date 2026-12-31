@@ -1,25 +1,46 @@
 # Masterfile Splitter
 
-Splits a marketplace masterfile (.xlsx) into **Complete** and **Incomplete** SKUs. For Walmart US, eBay (US/UK/DE/AU) and TikTok it also validates every value and gives an error report. It runs as a Streamlit web app (`app.py`) or from the command line (`split_masterfile.py`, which holds every marketplace's rules). The engine uses only the Python standard library.
+Validates a marketplace masterfile (.xlsx) and splits it into **Complete**, **Incomplete** and **Duplicate** SKUs. It runs as a Streamlit web app (`app.py`) or from the command line (`split_masterfile.py`, which holds every marketplace's rules). The engine uses only the Python standard library.
 
 ## Marketplaces
 
-The app opens with a **Marketplace** dropdown. Each marketplace has its own splitting logic.
+The app opens with a **Marketplace** dropdown. Each marketplace has its own rules.
 
 | Marketplace | Status |
 |---|---|
 | Mirakl (e.g. Tesco UK, Macy's) | Built, see "How it decides (Mirakl)" |
 | Target | Built, see "How it decides (Target)" |
-| Walmart US | Built (split + error report), see "Walmart US validator" |
-| eBay (US, UK, DE, AU) | Built (split + error report), see "eBay validator" |
-| TikTok | Built (split + error report), see "TikTok validator" |
-| Bol, cDiscount, Zalando, Allegro, OTTO, Noon, Walmart CA, Mercado Libre | In the dropdown, logic not built yet |
+| Walmart US | Built, see "Walmart US validator" |
+| eBay (US, UK, DE, AU) | Built, see "eBay validator" |
+| TikTok | Built, see "TikTok validator" |
+| Noon | Built, see "Noon validator" |
+| Bol, cDiscount, Zalando, Allegro, OTTO, Walmart CA, Mercado Libre | In the dropdown, logic not built yet |
+
+## Validate or Split (every marketplace)
+
+After the files are uploaded, the app asks what to do:
+
+| Choice | Downloads |
+|---|---|
+| **Validate** | Error report (`<name> - Error Report.xlsx`) and summary (`<name> - Summary.csv`) |
+| **Split into Complete / Incomplete** | `<name> - Complete.xlsx`, `<name> - Incomplete.xlsx`, `<name> - Duplicate.xlsx` (only when there are duplicates), plus the error report and summary |
+
+The error report has a Summary sheet and an Errors sheet (Row, SKU, Column, Current Value, Error, plus Tab / Expected Value / Rule where that marketplace has them). The SKU column comes from **SKU** (Mirakl; **Shop SKU** if there's no SKU column, as in Macy's), **Partner SKU** (Target), **SKU** (Walmart, eBay), **Seller SKU** (TikTok) and **Partner SKU Unique** (Noon).
+
+## Duplicates (every marketplace)
+
+- **Checked columns:** any column whose header is SKU, Shop SKU, Seller SKU, Partner SKU, Partner SKU Unique, UPC, EAN, GTIN, Barcode, Product ID, External Product ID or Identifier Code. Case, extra spaces, `(+)` and `*` in the header are ignored. Columns that repeat on purpose, such as Parent SKU and Variant Group, aren't checked.
+- **Comparison:** values are compared exactly as they are in the file; blank cells are ignored.
+- **Error report:** every copy gets a yellow line, for example "Duplicate UPC - same value in rows 12, 15". Duplicates count as errors.
+- **Split:** every row that shares a duplicated value goes to the Duplicate file and is left out of Complete and Incomplete. For Walmart, a duplicated SKU leaves both tabs. The Duplicate file is the original template with only those rows, like Complete.
+
+The list is `ID_HEADERS` in `split_masterfile.py`.
 
 The marketplace list is at the top of `app.py`. To build one, write its splitter function and set it as that marketplace's `splitter` in `MARKETPLACES`. Until then the app shows "not built yet" for it.
 
 ## Walmart US validator
 
-The validator checks a Walmart masterfile, reports every error, and splits it into Complete and Incomplete (see "Complete / Incomplete for Walmart, eBay and TikTok"). The uploaded file itself is never changed.
+The validator checks a Walmart masterfile, reports every error, and splits it into Complete and Incomplete (see "Complete / Incomplete (every marketplace)"). The uploaded file itself is never changed.
 
 - **How it reads the file:** columns are found by header name (the header row is the one with "SKU" above the technical name "sku"), so their position doesn't matter. A "(+)" in a header is optional when matching.
 - **Which rows:** only rows that contain a SKU are checked, starting below the descriptions row.
@@ -85,7 +106,7 @@ Every other column is optional.
 
 **Errors reported:** "Must be filled in", "Value does not match", "Must be blank", and "Column not found" for a mandatory column missing from the file. A column that must be blank may be absent.
 
-**Output:** a summary (region, SKUs checked, SKUs passed, SKUs with errors, total errors), an error table (Row, SKU, Column, Current Value, Expected Value, Error), and the same report as `<name> - <region> Error Report.xlsx`.
+**Output:** a summary (region, SKUs checked, SKUs passed, SKUs with errors, total errors), an error table (Row, SKU, Column, Current Value, Expected Value, Error), and the same report as `<name> - <region> - Error Report.xlsx`.
 
 The rules are in `EBAY_COMMON` and `EBAY_REGIONS` in the "eBay validator" section of `split_masterfile.py`.
 
@@ -121,17 +142,26 @@ Every TikTok Shop template follows the same logic, so the rules are read from ea
 
 The fixed rules are the `TT_*` settings in the "TikTok validator" section of `split_masterfile.py`.
 
-## Complete / Incomplete for Walmart, eBay and TikTok
+## Noon validator
 
-These three marketplaces are split with exactly the validation rules above, the same way Mirakl and Target are split:
+- **How it reads the file:** tab `template_data` (or the first tab with a "Partner SKU Unique" header). Headers are in row 8 and technical codes in row 9, and data starts at row 10. Columns are found by header name. Rows 1–7 are copied unchanged and not checked.
+- **Which rows:** every row from row 10 with a value in any mandatory column.
+- **Mandatory (these alone decide Complete / Incomplete):** Family, Product Type, Product Subtype, Partner SKU Unique, Brand, Product Title, Long Description, Feature Bullet 1–5, Item Condition, Image URL 1–5.
+- **Dropdowns:** a filled dropdown cell must be **exactly** a value of its list; capital letters and spaces count. Product Type must be in the list for its Family and Product Subtype in the list for its Product Type, worked out the way the template's own dropdown formula does. Parent Child Variation, Item Condition and the VAT rates are checked against their lists. A wrong dropdown value is an error in the report, but on its own it doesn't make the SKU Incomplete.
+- **Optional:** every other column.
 
-- **Complete:** the SKU has no errors. TikTok's yellow warnings don't count as errors.
+The list is `NOON_MANDATORY` in the "Noon validator" section of `split_masterfile.py`.
+
+## Complete / Incomplete (every marketplace)
+
+- **Complete:** the SKU has no errors. TikTok's yellow warnings don't count as errors. For Noon, only blank mandatory fields count.
 - **Incomplete:** the SKU has at least one error. The **Missing Attributes** column lists only the mandatory fields that are blank. If a SKU has other errors but no blank fields (a wrong fixed value, a value outside a dropdown, a field that must be blank), the column says **No missing fields - see error report**.
+- **Duplicate:** see "Duplicates".
 - **Column not found:** if a listed column (or Walmart section) is missing from the whole file, every SKU is Incomplete and that column is listed as missing for each one.
-- **Walmart:** both tabs (Product Content And Site Exp and Trade Item Configurations) are kept in both files, each holding only that file's SKUs. A SKU with an error in either tab is Incomplete in both tabs.
-- **Rows without a SKU** (Walmart, eBay) aren't checked, so they're left out of both files and counted in a note.
+- **Walmart:** both tabs (Product Content And Site Exp and Trade Item Configurations) are kept in every file, each holding only that file's SKUs. A SKU with an error in either tab is Incomplete in both tabs.
+- **Rows without a SKU** (Walmart, eBay), or Noon rows with no mandatory value, aren't checked, so they're left out of every file and counted in a note.
 
-Each file gives four downloads: `<name> - Complete.xlsx`, `<name> - Incomplete.xlsx`, `<name> - Summary.csv` and the error report. eBay file names also include the region, for example `<name> - eBay UK - Complete.xlsx`. The template rows above the first SKU (headers, instructions, TikTok's example row) are kept unchanged, and SKU rows are renumbered from the first data row.
+eBay file names also include the region, for example `<name> - eBay UK - Complete.xlsx`. The template rows above the first SKU (headers, instructions, TikTok's example row) are kept unchanged, and SKU rows are renumbered from the first data row.
 
 ## How it decides (Target)
 
@@ -158,7 +188,9 @@ A SKU is Complete when every mandatory cell has a value. These rules are in `TAR
 |---|---|
 | `<name> - Complete.xlsx` | Complete SKUs in the original template, ready to upload |
 | `<name> - Incomplete.xlsx` | Incomplete SKUs in the original template, with a **Missing Attributes** column added after the last column |
-| `<name> - Summary.csv` | Total, Complete and Incomplete counts, plus every missing attribute ranked by how many SKUs miss it |
+| `<name> - Duplicate.xlsx` | SKUs with a duplicated SKU / UPC / EAN / GTIN value, in the original template (only when there are duplicates) |
+| `<name> - Error Report.xlsx` | Summary and every error, duplicates in yellow |
+| `<name> - Summary.csv` | Total, Complete, Incomplete and Duplicate counts, error counts, plus every missing attribute ranked by how many SKUs miss it |
 
 **What stays unchanged:** every sheet, style, dropdown, colour rule, named range and macro is copied as-is. Only the SKU rows on the `Data` sheet are selected and renumbered from row 3. The `Error Details` sheet is copied unchanged, so its line numbers still refer to the original file. Completely blank rows are skipped and counted in the summary.
 
@@ -190,13 +222,15 @@ python split_masterfile.py -l files.txt
 python split_masterfile.py --marketplace walmart "Walmart-Full-Swanson-22 SKUs-Updated.xlsx" -o reports
 python split_masterfile.py --marketplace ebay --region uk "eBay UK masterfile.xlsx" -o reports
 python split_masterfile.py --marketplace tiktok "TTS-Full-Prompt Template.xlsx" -o reports
+python split_masterfile.py --marketplace noon --mode validate "Noon-Full-Animigo-Uploaded.xlsx" -o reports
 ```
 
 | Option | Description |
 |---|---|
 | `files` | One or more masterfile paths |
-| `-m`, `--marketplace` | `mirakl` (default), `target`, `walmart`, `ebay` or `tiktok` (these three also write an error report) |
+| `-m`, `--marketplace` | `mirakl` (default), `target`, `walmart`, `ebay`, `tiktok` or `noon` |
+| `--mode` | `split` (default): every file; `validate`: only the error report and summary |
 | `-r`, `--region` | eBay region: `us`, `uk`, `de` or `au` (required with `ebay`) |
 | `-l`, `--list-file` | Text file with one masterfile path per line (`#` lines ignored) |
 | `-o`, `--out-dir` | Output folder (default `split_output`) |
-| `--top` | How many top missing attributes, or errors for Walmart, to print (default 10) |
+| `--top` | How many errors to print (default 10) |
