@@ -1,6 +1,17 @@
 # Masterfile Splitter
 
-Validates a marketplace masterfile (.xlsx) and splits it into **Complete**, **Incomplete** and **Duplicate** SKUs. It runs as a Streamlit web app (`app.py`) or from the command line (`split_masterfile.py`, which holds every marketplace's rules). The engine uses only the Python standard library.
+Validates a marketplace masterfile (.xlsx) and splits it into **Complete**, **Incomplete** and **Duplicate** SKUs. It runs as a Streamlit web app or from the command line. The engine uses only the Python standard library.
+
+| File | What it holds |
+|---|---|
+| `app.py` | The screen only: dropdowns, upload, Validate / Split buttons, progress bar, results, error table, one download button |
+| `backend.py` | The marketplace list, how a file is checked, the download ZIP and the error log |
+| `split_masterfile.py` | Every marketplace's rules and the splitting (also the command line) |
+| `.streamlit/config.toml` | Hides technical error details and the developer menu on the page |
+
+The screen shows no rules, code or technical errors. If a file can't be checked, the user sees a short message, and the details are written to the app log (Streamlit **Manage app** → logs).
+
+**Large files:** the rows are checked in batches of 500 (`ROW_BATCH`), and the progress bar moves after each batch. The file is read once and stays whole in memory, so checks that need every row (duplicates, TikTok variations) run across all rows, row numbers are the file's own, and the result is the same as checking every row at once. Nothing is written to disk.
 
 ## Marketplaces
 
@@ -19,25 +30,25 @@ The app opens with a **Marketplace** dropdown. Each marketplace has its own rule
 
 ## Validate or Split (every marketplace)
 
-After the files are uploaded, the app asks what to do:
+After the files are uploaded, click a button. Everything comes in one .zip download:
 
-| Choice | Downloads |
+| Button | Files in the .zip |
 |---|---|
 | **Validate** | Error report (`<name> - Error Report.xlsx`) and summary (`<name> - Summary.csv`) |
-| **Split into Complete / Incomplete** | `<name> - Complete.xlsx`, `<name> - Incomplete.xlsx`, `<name> - Duplicate.xlsx` (only when there are duplicates), plus the error report and summary |
+| **Split** | `<name> - Complete.xlsx`, `<name> - Incomplete.xlsx`, `<name> - Duplicate.xlsx` (only when there are duplicates), plus the error report and summary |
 
-The error report has a Summary sheet and an Errors sheet (Row, SKU, Column, Current Value, Error, plus Tab / Expected Value / Rule where that marketplace has them). The SKU column comes from **SKU** (Mirakl; **Shop SKU** if there's no SKU column, as in Macy's), **Partner SKU** (Target), **SKU** (Walmart, eBay), **Seller SKU** (TikTok) and **Partner SKU Unique** (Noon).
+The error report has a Summary sheet and an Errors sheet (Row, SKU, Column, Current Value, Error, plus Tab / Expected Value / Rule where that marketplace has them). The **Error** column says what to fix in one sentence, for example "Size (AB) is mandatory and is blank", "Color (E): the value is not in the dropdown list" or "SKU (C) is duplicated: the same value is in rows 12, 15" (`error_sentence` in `split_masterfile.py`). The SKU column comes from **SKU** (Mirakl; **Shop SKU** if there's no SKU column, as in Macy's), **Partner SKU** (Target), **SKU** (Walmart, eBay), **Seller SKU** (TikTok) and **Partner SKU Unique** (Noon).
 
 ## Duplicates (every marketplace)
 
 - **Checked columns:** any column whose header is SKU, Shop SKU, Seller SKU, Partner SKU, Partner SKU Unique, UPC, EAN, GTIN, Barcode, Product ID, External Product ID or Identifier Code. Case, extra spaces, `(+)` and `*` in the header are ignored. Columns that repeat on purpose, such as Parent SKU and Variant Group, aren't checked.
 - **Comparison:** values are compared exactly as they are in the file; blank cells are ignored.
-- **Error report:** every copy gets a yellow line, for example "Duplicate UPC - same value in rows 12, 15". Duplicates count as errors.
+- **Error report:** every copy gets a yellow line, for example "UPC (F) is duplicated: the same value is in rows 12, 15". Duplicates count as errors.
 - **Split:** every row that shares a duplicated value goes to the Duplicate file and is left out of Complete and Incomplete. For Walmart, a duplicated SKU leaves both tabs. The Duplicate file is the original template with only those rows, like Complete.
 
 The list is `ID_HEADERS` in `split_masterfile.py`.
 
-The marketplace list is at the top of `app.py`. To build one, write its splitter function and set it as that marketplace's `splitter` in `MARKETPLACES`. Until then the app shows "not built yet" for it.
+The marketplace list is `MARKETPLACES` in `backend.py`. To build one, write its function in `split_masterfile.py` and set it as that marketplace's `runner`. Until then the app shows "isn't available yet" for it.
 
 ## Walmart US validator
 
@@ -105,7 +116,7 @@ When **eBay** is chosen, a second **Region** dropdown appears: eBay US, eBay UK,
 
 Every other column is optional.
 
-**Errors reported:** "Must be filled in", "Value does not match", "Must be blank", and "Column not found" for a mandatory column missing from the file. A column that must be blank may be absent.
+**Errors reported:** "<column> is mandatory and is blank", "<column> must be "<expected value>"", "<column> must be blank", and "<column> is mandatory, but this column is not in the file". A column that must be blank may be absent.
 
 **Output:** a summary (region, SKUs checked, SKUs passed, SKUs with errors, total errors), an error table (Row, SKU, Column, Current Value, Expected Value, Error), and the same report as `<name> - <region> - Error Report.xlsx`.
 
@@ -213,7 +224,7 @@ A SKU is Complete when every mandatory cell has a value. These rules are in `TAR
 ## Deploy on Streamlit Community Cloud (via GitHub)
 
 1. **Create the repo.** On GitHub, create a new repository, for example `masterfile-splitter`. Make it private if your plan allows.
-2. **Upload the files.** Click **Add file → Upload files** and drag in the contents of this folder: `app.py`, `split_masterfile.py`, `requirements.txt`, `README.md` and `.gitignore`. Commit to `main`. Don't upload any catalog `.xlsx` files.
+2. **Upload the files.** Click **Add file → Upload files** and drag in the contents of this folder: `app.py`, `backend.py`, `split_masterfile.py`, `requirements.txt`, `README.md`, `.gitignore` and the `.streamlit` folder (with `config.toml` inside). Commit to `main`. Don't upload any catalog `.xlsx` files.
 3. **Create the app.** Go to <https://share.streamlit.io>, sign in with GitHub, and click **Create app → Deploy a public app from GitHub**.
 4. **Point it at the repo.** Choose your repository, branch `main`, and main file path `app.py`. Under **Advanced settings**, pick Python 3.11 or 3.12.
 5. **Deploy.** Click **Deploy**. The first build takes a minute or two. You'll get a URL like `https://<your-app>.streamlit.app`.

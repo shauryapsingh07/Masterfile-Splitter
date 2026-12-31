@@ -84,6 +84,7 @@ Examples:
     python split_masterfile.py -l files.txt
 """
 import argparse
+import contextlib
 import csv
 import datetime
 import html
@@ -92,6 +93,7 @@ import os
 import posixpath
 import re
 import sys
+import threading
 import zipfile
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -140,6 +142,49 @@ LOOKUP_SHEET_RE = re.compile(
 
 # Excel's legacy colour palette entries that are red.
 INDEXED_REDS = {"2": "FF0000", "10": "FF0000", "16": "800000"}
+
+
+# ---------------------------------------------------------------- progress
+# Rows are checked in batches of ROW_BATCH; after each batch the progress callback (if any) is told how
+# far the file is. The whole file stays loaded, so checks that need every row (duplicates, variations)
+# still see all rows, and row numbers are the file's own. The callback is per thread (per app session).
+
+ROW_BATCH = 500
+CHECK_START, CHECK_END = 0.10, 0.75          # share of the progress bar used by the row checks
+_PROGRESS = threading.local()
+
+
+@contextlib.contextmanager
+def progress_reporting(callback):
+    """Send progress (0.0 - 1.0) of the file being checked to callback while the block runs."""
+    previous = getattr(_PROGRESS, "callback", None)
+    _PROGRESS.callback = callback
+    try:
+        yield
+    finally:
+        _PROGRESS.callback = previous
+
+
+def report_progress(fraction):
+    callback = getattr(_PROGRESS, "callback", None)
+    if callback is not None:
+        try:
+            callback(min(max(float(fraction), 0.0), 1.0))
+        except Exception:                    # progress must never stop a check
+            pass
+
+
+def in_batches(items, share=(0, 1)):
+    """Yield every item in order, reporting progress after each batch of ROW_BATCH items.
+    share = (part, parts) when a file is checked in several loops (tabs), so the bar keeps moving forward."""
+    items = list(items)
+    part, parts = share
+    span = (CHECK_END - CHECK_START) / max(parts, 1)
+    base = CHECK_START + span * part
+    for start in range(0, len(items), ROW_BATCH):
+        yield from items[start:start + ROW_BATCH]
+        report_progress(base + span * min(start + ROW_BATCH, len(items)) / len(items))
+    report_progress(base + span)
 
 
 # ---------------------------------------------------------------- helpers
@@ -603,7 +648,7 @@ def _split(source, name, sheet_name, make_checker, rules_name, sku_headers, fall
                                      "error report is left blank."]
 
     errors, checked, sku_of, blank_rows = [], [], {}, 0
-    for r, row_xml in rows:
+    for r, row_xml in in_batches(rows):
         if r <= HEADER_ROWS:
             continue
         cells = parse_cells(row_xml, sst)
@@ -942,7 +987,7 @@ def find_cols(tab, report, labels, rule):
 def check_trade(tab, report):
     rule = "Trade Item Configurations: always mandatory"
     cols = find_cols(tab, report, TRADE_REQUIRED, rule)
-    for r in tab.sku_rows:
+    for r in in_batches(tab.sku_rows, share=(0, 2)):
         report.register(tab, r)
         for c in cols:
             if is_blank(tab.value(r, c)):
@@ -996,7 +1041,7 @@ def check_product(tab, grey, report):
         report.notes.append(f"No '{BATT_TYPE}' column, so lithium battery fields were required for every "
                             f"SKU with Batteries Included = Yes.")
 
-    for r in tab.sku_rows:
+    for r in in_batches(tab.sku_rows, share=(1, 2)):
         report.register(tab, r)
         flagged = set()
 
@@ -1332,7 +1377,7 @@ def validate_ebay(source, name, region):
     checks.sort()
 
     sku_rows = [r for r in sorted(cells) if r > header_row and not is_blank(cells[r].get(sku_col))]
-    for r in sku_rows:
+    for r in in_batches(sku_rows):
         row = cells[r]
         sku = row[sku_col].strip()
         for c, expected in checks:
@@ -1602,7 +1647,7 @@ def _tt_check(cells, heading_row, dropdowns, styles, sheet_cells, notes):
         list_cache[cache_key] = result
         return result
 
-    for r in rows:
+    for r in in_batches(rows):
         sku = v(r, c_sku).strip()
         flagged = set()
 
@@ -1915,7 +1960,7 @@ def validate_noon(source, name):
 
         rows = [r for r in sorted(cells) if r >= first and any(not is_blank(cells[r].get(c)) for c in mandatory)]
         sku_of = {}
-        for r in rows:
+        for r in in_batches(rows):
             row = cells[r]
             sku = (row.get(sku_col) or "").strip()
             sku_of[r] = sku
@@ -2237,7 +2282,7 @@ def validate_mercado_libre(source, name):
                                        for c in range(c1, c2 + 1) if not is_blank(data[r].get(c))}
             return list_cache[key]
 
-        for tab, path in paths.items():
+        for tab_index, (tab, path) in enumerate(paths.items()):
             if norm(tab) in ML_SKIP_TABS:
                 continue
             sheet_xml = z.read(path).decode("utf-8")
@@ -2336,7 +2381,7 @@ def validate_mercado_libre(source, name):
                 id_cols[upc] = ML_UPC
 
             rows, sku_of, skipped = [], {}, 0
-            for r in sorted(table):
+            for r in in_batches(sorted(table), share=(tab_index, len(paths))):
                 if r < first:
                     continue
                 if is_blank(text(r, title_col)) and is_blank(text(r, sku_col)):
@@ -2484,6 +2529,42 @@ def _counts_as_missing(e):
     return _is_missing(e.get("Error")) or "_label" in e
 
 
+def error_sentence(e):
+    """The error as one sentence that says what to fix, e.g. 'Size (AB) is mandatory and is blank'.
+    Used for the Error column of the report and the screen, after Complete / Incomplete is decided."""
+    column = str(e.get("Column") or "").strip() or "This field"
+    text = str(e.get("Error") or "").strip()
+    warning = text.startswith(WARNING_PREFIX)
+    if warning:
+        text = text[len(WARNING_PREFIX):]
+    lower = text[:1].lower() + text[1:]
+    expected = str(e.get("Expected Value") or "").strip()
+    if text == "Must be filled in":
+        sentence = f"{column} is mandatory and is blank"
+    elif text == "Column not found":
+        sentence = f"{column} is mandatory, but this column is not in the file"
+    elif text == "Section not found":
+        sentence = f"The section \"{column}\" is not in the file"
+    elif text == "Value does not match":
+        sentence = f"{column} must be \"{expected}\"" if expected else f"{column} does not have the expected value"
+    elif text == "Duplicate variation":
+        sentence = (f"{column}: duplicate variation - another row has the same product name, primary and "
+                    "secondary variation value")
+    elif text.startswith("Duplicate ") and " - same value in " in text:
+        sentence = f"{column} is duplicated: the same value is in {text.split(' - same value in ', 1)[1]}"
+    elif text.startswith("Category not found in "):
+        sentence = f"{column}: the category is not in {text[len('Category not found in '):]}"
+    elif text.startswith("Not in the dropdown list"):
+        sentence = f"{column}: the value is {lower}"
+    elif text.startswith(("Must ", "Longer than", "Too long")):
+        sentence = f"{column} {'is ' if not text.startswith('Must ') else ''}{lower}"
+    elif text.startswith("At least one") or " must " in text:
+        sentence = text                                  # already says what to fill in
+    else:
+        sentence = f"{column}: {text}"
+    return (WARNING_PREFIX + sentence) if warning else sentence
+
+
 def _duplicates_across(sheets, parsed):
     """Mercado Libre: {(sheet index, row): [(column, header, value, [(sheet index, row), ...])]} for the
     id_cols of every sheet together, so the same SKU / UPC in two category tabs is a duplicate too."""
@@ -2614,6 +2695,7 @@ def finish_result(source, result, sheets, rules_name, columns, widths, incomplet
             plans.append((complete, incomplete, duplicate, missing))
 
         # ---- output workbooks: the original template with only the selected SKU rows
+        report_progress(0.80)
         parts = {"complete_xlsx": {}, "incomplete_xlsx": {}, "duplicate_xlsx": {}}
         for s, (prefix, rows, suffix, _), (complete, incomplete, duplicate, missing) in zip(sheets, parsed, plans):
             header = [(r, rows[r]) for r in sorted(rows) if r < s["first_data"]]
@@ -2713,6 +2795,9 @@ def finish_result(source, result, sheets, rules_name, columns, widths, incomplet
                      f"{p['SKUs']} SKUs - {p['Complete']} Complete, {p['Incomplete']} Incomplete, "
                      f"{p['Duplicate']} Duplicate, {p['Errors']} errors"] for p in per]
     summary += [["Note", n] for n in notes]
+    report_progress(0.95)
+    for e in errors:                   # say what to fix, e.g. "Size (AB) is mandatory and is blank"
+        e["Error"] = error_sentence(e)
     result["report_xlsx"] = report_xlsx(summary, errors, columns, widths, yellow_rows=result["yellow_rows"])
     result["summary_csv"] = summary_csv({**result, "warnings": notes}).encode("utf-8")
     if categories:                     # the split files' names and SKU counts per category
@@ -2731,6 +2816,7 @@ def finish_result(source, result, sheets, rules_name, columns, widths, incomplet
         w.writerows([x["File"], x["Category"], x["SKUs"]] for x in listing)
         result["file_list"] = listing
         result["file_list_csv"] = ("﻿" + buf.getvalue()).encode("utf-8")
+    report_progress(1.0)
     return result
 
 
