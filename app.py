@@ -9,8 +9,9 @@ import zipfile
 
 import streamlit as st
 
-from split_masterfile import (EBAY_ANY, EBAY_BLANK, EBAY_RULES, TARGET_RULES, output_names, report_name,
-                              split_target, split_workbook, validate_ebay, validate_walmart)
+from split_masterfile import (EBAY_ANY, EBAY_BLANK, EBAY_RULES, TARGET_RULES, WARNING_PREFIX, YELLOW_RGB,
+                              output_names, report_name, split_target, split_workbook, validate_ebay,
+                              validate_tiktok, validate_walmart)
 
 
 def ebay_rules_text(region):
@@ -59,6 +60,30 @@ MARKETPLACES = {
         "regions": list(EBAY_RULES),     # shows the Region dropdown; each region has its own rules
         "note": "eBay masterfiles (US, UK, DE, AU). Pick the region, then upload; columns are found by header "
                 "name and the file is not changed.",
+    },
+    "TikTok": {
+        "splitter": validate_tiktok,
+        "kind": "validate",
+        "label": "TikTok",
+        "note": "TikTok Shop templates (tab 'Template'). The rules are read from each file: the Mandatory "
+                "headings row, the category highlighting in the hidden HiddenStyle tab, and the dropdown lists. "
+                "The file is not changed.",
+        "rules": "Every row from the first data row down that has any data is checked:\n"
+                 "- **Mandatory:** columns headed *Mandatory*, columns highlighted (red border) for the row's "
+                 "category, plus **Seller SKU** and **Product Status**\n"
+                 "- **Must be blank:** grey (Forbid) cells for the category, and **Starting bid** always\n"
+                 "- **Warehouses:** at least one warehouse quantity filled, and every filled quantity must be **0**\n"
+                 "- **CA prop 65:** Yes → Reprotoxic chemicals / Carcinogen filled; No → left blank. "
+                 "**Dangerous goods** = Yes → Safety Data Sheet filled\n"
+                 "- **Variations:** same Product name on 2+ rows → Primary variation name, value and image 1; "
+                 "same Product name and primary name/value on 2+ rows → Secondary variation name and value; "
+                 "same Product name + primary value + secondary value → *Duplicate variation*\n"
+                 "- **Dropdowns:** a filled dropdown cell must use a value from its list\n"
+                 "- **Unknown category:** *Category not found in template*, the other rules still apply\n"
+                 "- **Yellow warnings** (not counted as errors): Seller SKU over 100 characters, variation names "
+                 "over 20 characters, weight/dimensions not above 0, Retail Price outside 0.01–7,600, image URLs "
+                 "not starting with http:// or https://\n\n"
+                 "Cells holding only spaces count as blank. Values are never changed or guessed.",
     },
     "Walmart US": {
         "splitter": validate_walmart,
@@ -176,6 +201,8 @@ if VALIDATOR:
         c2.metric("SKUs passed", f"{res['skus_passed']:,}")
         c3.metric("SKUs with errors", f"{res['skus_with_errors']:,}")
         c4.metric("Total errors", f"{res['total_errors']:,}")
+        if res.get("total_warnings"):
+            st.caption(f"Plus {res['total_warnings']:,} warning(s), shown in yellow. Warnings don't count as errors.")
         if res["file_level_errors"]:
             st.warning(f"{res['file_level_errors']} listed column(s) or section(s) were not found in this file; "
                        "they are at the top of the error table.")
@@ -186,7 +213,15 @@ if VALIDATOR:
         if res["errors"]:
             text_cols = ("Row", "Current Value", "Expected Value")
             table = [{k: (str(v) if k in text_cols else v) for k, v in e.items()} for e in res["errors"]]
-            st.dataframe(table, hide_index=True, use_container_width=True)
+            if res.get("total_warnings"):
+                import pandas as pd   # installed with Streamlit
+
+                yellow = f"background-color: #{YELLOW_RGB[2:]}"
+                styled = pd.DataFrame(table).style.apply(
+                    lambda row: [yellow if str(row["Error"]).startswith(WARNING_PREFIX) else ""] * len(row), axis=1)
+                st.dataframe(styled, hide_index=True, use_container_width=True)
+            else:
+                st.dataframe(table, hide_index=True, use_container_width=True)
         else:
             st.success(f"No errors: every SKU meets all the {res.get('region') or config.get('label', marketplace)} rules.")
     st.stop()

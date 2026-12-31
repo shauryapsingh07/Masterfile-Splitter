@@ -42,9 +42,15 @@ own list in EBAY_RULES: a column is mandatory (any value), mandatory with one ex
 (capital letters and spaces at the start or end are ignored), or must be blank. It writes an
 error report and never changes the masterfile.
 
+And the TikTok Shop validator (--marketplace tiktok). It reads the rules from each uploaded
+template: the Mandatory headings row, the hidden HiddenStyle tab (red border = required,
+grey = must be blank, per category) and the dropdown lists, plus the agreed TT_* rules.
+Format checks are reported as yellow warnings that don't count as errors.
+
 Used two ways:
     * command line:  python split_masterfile.py "Tesco UK All Catalog.xlsx" -o split
     * Streamlit app: app.py calls split_workbook() / split_target() / validate_walmart() / validate_ebay()
+                     / validate_tiktok()
 
 Examples:
     python split_masterfile.py "Tesco UK All Catalog.xlsx"
@@ -52,6 +58,7 @@ Examples:
     python split_masterfile.py --marketplace target "Item Type Template Dietary Supplements.xlsx"
     python split_masterfile.py --marketplace walmart "Walmart-Full-Swanson-22 SKUs-Updated.xlsx" -o reports
     python split_masterfile.py --marketplace ebay --region uk "eBay UK masterfile.xlsx" -o reports
+    python split_masterfile.py --marketplace tiktok "TTS-Full-Prompt Template.xlsx" -o reports
     python split_masterfile.py -l files.txt
 """
 import argparse
@@ -996,7 +1003,9 @@ def _xml_text(value):
     return html.escape(BAD_XML_CHARS.sub("", str(value)), quote=False)
 
 
-def _sheet_xml(rows, widths, autofilter=False):
+def _sheet_xml(rows, widths, autofilter=False, row_styles=None):
+    """row_styles: optional {sheet row number: cell style index} for shaded rows."""
+    row_styles = row_styles or {}
     out = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
            f'<worksheet xmlns="{MAIN_NS}">',
            '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" '
@@ -1008,7 +1017,7 @@ def _sheet_xml(rows, widths, autofilter=False):
         cells = []
         for c, value in enumerate(row, 1):
             ref = f"{num_to_col(c)}{r}"
-            style = ' s="1"' if r == 1 else ""
+            style = ' s="1"' if r == 1 else (f' s="{row_styles[r]}"' if r in row_styles else "")
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 cells.append(f'<c r="{ref}"{style}><v>{value}</v></c>')
             elif value not in (None, ""):
@@ -1026,11 +1035,20 @@ WALMART_COLUMNS = ["Tab", "Row", "SKU", "Column", "Current Value", "Error", "Rul
 WALMART_WIDTHS = [28, 7, 26, 44, 40, 44, 60]
 
 
-def report_xlsx(summary_rows, errors, columns=WALMART_COLUMNS, widths=WALMART_WIDTHS):
-    """A small two-sheet workbook (Summary, Errors), written with the standard library only."""
+YELLOW_RGB = "FFFFEB9C"
+
+
+def report_xlsx(summary_rows, errors, columns=WALMART_COLUMNS, widths=WALMART_WIDTHS, yellow_rows=None):
+    """A small two-sheet workbook (Summary, Errors), written with the standard library only.
+    yellow_rows: optional indexes into errors whose rows are shaded yellow (warnings)."""
     error_rows = [columns] + [[e[k] for k in columns] for e in errors]
+    shaded = {i + 2: 2 for i in (yellow_rows or [])}          # +2: header row, 1-based rows
     sheets = [("Summary", _sheet_xml([["Item", "Value"]] + summary_rows, [28, 100])),
-              ("Errors", _sheet_xml(error_rows, widths, autofilter=True))]
+              ("Errors", _sheet_xml(error_rows, widths, autofilter=True, row_styles=shaded))]
+    yellow_fill = (f'<fill><patternFill patternType="solid"><fgColor rgb="{YELLOW_RGB}"/></patternFill></fill>'
+                   if shaded else "")
+    yellow_xf = ('<xf numFmtId="0" fontId="0" fillId="3" borderId="0" xfId="0" applyFill="1"/>'
+                 if shaded else "")
     last = f"$A$1:${num_to_col(len(columns))}${max(len(error_rows), 1)}"
     parts = {
         "[Content_Types].xml":
@@ -1073,13 +1091,15 @@ def report_xlsx(summary_rows, errors, columns=WALMART_COLUMNS, widths=WALMART_WI
             f'<styleSheet xmlns="{MAIN_NS}">'
             '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
             '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
-            '<fills count="3"><fill><patternFill patternType="none"/></fill>'
+            f'<fills count="{4 if shaded else 3}"><fill><patternFill patternType="none"/></fill>'
             '<fill><patternFill patternType="gray125"/></fill>'
-            '<fill><patternFill patternType="solid"><fgColor rgb="FFD9E1F2"/></patternFill></fill></fills>'
+            '<fill><patternFill patternType="solid"><fgColor rgb="FFD9E1F2"/></patternFill></fill>'
+            + yellow_fill + '</fills>'
             '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
             '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
-            '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
-            '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs>'
+            f'<cellXfs count="{3 if shaded else 2}"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+            '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/>'
+            + yellow_xf + '</cellXfs>'
             '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
             "</styleSheet>",
     }
@@ -1294,7 +1314,416 @@ def validate_ebay(source, name, region):
     return result
 
 
-VALIDATORS = {"walmart": validate_walmart, "ebay": validate_ebay}
+# ================================================================ TikTok validator
+# Reports errors only; the masterfile is never changed. Every TikTok Shop template follows the
+# same logic, so the rules are read from each uploaded file itself:
+#   * the headings row (Mandatory / Optional / Conditionally mandatory): "Mandatory" = always required
+#   * the hidden HiddenStyle tab: for each category, a column marked "Mandatory" gets a red border
+#     when blank (required) and "Forbid" is greyed out (must be blank)
+#   * the template's dropdown lists, fixed or per category (HiddenAttr): values must come from the list
+# plus the rules confirmed by the Marketplace Masterfile team (TIKTOK_* below). Format checks are
+# yellow warnings: they are listed but do not count as errors.
+
+TIKTOK_SHEET = "Template"
+TIKTOK_STYLE_SHEET = "HiddenStyle"
+TIKTOK_HEADINGS = {"mandatory", "optional", "conditionally mandatory"}
+TIKTOK_COLUMNS = ["Row", "SKU", "Column", "Current Value", "Error", "Rule"]
+TIKTOK_WIDTHS = [7, 26, 44, 40, 50, 60]
+WARNING_PREFIX = "Warning: "
+
+TT_CATEGORY, TT_PRODUCT_NAME = "Category", "Product name"
+TT_SELLER_SKU, TT_STATUS, TT_STARTING_BID = "Seller SKU", "Product Status", "Starting bid"
+TT_PRIMARY_NAME, TT_PRIMARY_VALUE = "Primary variation name (theme)", "Primary variation value (option)"
+TT_PRIMARY_IMAGE = "Primary variation image 1"
+TT_SECONDARY_NAME, TT_SECONDARY_VALUE = "Secondary variation name (theme)", "Secondary variation value (option)"
+TT_REPRO_FLAG, TT_REPRO = "CA prop 65: repro. chems", "Reprotoxic chemicals"
+TT_CARC_FLAG, TT_CARC = "CA prop 65: carcinogens", "Carcinogen"
+TT_DANGEROUS, TT_SDS = "Dangerous goods", "Safety Data Sheet (SDS)"          # headers start with these
+TT_WEIGHT_DIMS = ["Package weight", "Package length", "Package width", "Package height"]  # start with
+TT_PRICE = "Retail Price"                                                     # header starts with this
+TT_WAREHOUSE_PREFIX = "Quantity in"                                           # every warehouse column
+TT_ALWAYS = [TT_SELLER_SKU, TT_STATUS]               # mandatory on top of the template's own rules
+TT_MAX_SKU_LEN, TT_MAX_VARIATION_NAME_LEN = 100, 20
+TT_PRICE_MIN, TT_PRICE_MAX = 0.01, 7600
+TT_IMAGE_RE = re.compile(r"^(main image|(product )?image \d+|primary variation image \d+)$")
+
+X14_DV_RE = re.compile(r"<x14:dataValidation\b([^>]*)>(.*?)</x14:dataValidation>", re.S)
+DV_RE = re.compile(r"<dataValidation\b([^>]*?)(?:/>|>(.*?)</dataValidation>)", re.S)
+XM_F_RE = re.compile(r"<xm:f>(.*?)</xm:f>", re.S)
+XM_SQREF_RE = re.compile(r"<xm:sqref>(.*?)</xm:sqref>", re.S)
+FORMULA1_RE = re.compile(r"<formula1>(.*?)</formula1>", re.S)
+SHEET_RANGE_RE = re.compile(r"^'?([^'!]+)'?!\$?([A-Z]+)\$?(\d*)(?::\$?([A-Z]+)\$?(\d*))?$")
+# OFFSET(HiddenAttr!$B$1,MATCH($A$7,HiddenAttr!$A$1:$A$4909,0)-1,0,COUNTIF(HiddenAttr!$A:$A,$A$7))
+OFFSET_LIST_RE = re.compile(r"OFFSET\(\s*'?([^'!]+)'?!\$?([A-Z]+)\$?1\s*,\s*MATCH\(\s*\$?[A-Z]+\$?\d+\s*,"
+                            r"\s*'?[^'!]+'?!\$?([A-Z]+)\$?1\s*:")
+SQREF_PART_RE = re.compile(r"^([A-Z]+)\d+(?::([A-Z]+)\d+)?$")
+
+
+def _tt_parse_list(formula):
+    """A dropdown's source: ('fixed', values) | ('range', sheet, c1, c2, r1, r2) | ('category', sheet,
+    key column, value column), or None if the formula is not a form this tool reads."""
+    formula = formula.strip().lstrip("=")
+    if len(formula) >= 2 and formula[0] == formula[-1] == '"':
+        return ("fixed", formula[1:-1].split(","))
+    m = OFFSET_LIST_RE.search(formula)
+    if m:
+        return ("category", m.group(1), col_to_num(m.group(3)), col_to_num(m.group(2)))
+    m = SHEET_RANGE_RE.match(formula)
+    if m:
+        c1 = col_to_num(m.group(2))
+        c2 = col_to_num(m.group(4) or m.group(2))
+        r1 = int(m.group(3)) if m.group(3) else 1
+        if m.group(4) is None:
+            r2 = r1 if m.group(3) else None            # one cell, or a whole column
+        else:
+            r2 = int(m.group(5)) if m.group(5) else None
+        return ("range", m.group(1), c1, c2, r1, r2)
+    return None
+
+
+def _tt_dropdowns(sheet_xml):
+    """{column number: dropdown source} for every list-type data validation on the sheet."""
+    items = []
+    for a, body in DV_RE.findall(sheet_xml):
+        f = FORMULA1_RE.search(body or "")
+        if attrs(a).get("type") == "list" and f:
+            items.append((attrs(a).get("sqref", ""), html.unescape(f.group(1))))
+    for a, body in X14_DV_RE.findall(sheet_xml):
+        f, sq = XM_F_RE.search(body), XM_SQREF_RE.search(body)
+        if attrs(a).get("type") == "list" and f and sq:
+            items.append((sq.group(1), html.unescape(f.group(1))))
+    found = {}
+    for sqref, formula in items:
+        source = _tt_parse_list(formula)
+        if source is None:
+            continue
+        for part in sqref.split():
+            m = SQREF_PART_RE.match(part.replace("$", ""))
+            if m:
+                for c in range(col_to_num(m.group(1)), col_to_num(m.group(2) or m.group(1)) + 1):
+                    found.setdefault(c, source)
+    return found
+
+
+def _tt_styles(cells):
+    """HiddenStyle tab -> {category (casefolded): {column: 'mandatory' | 'forbid' | 'optional'}}."""
+    out = {}
+    for r in sorted(cells):
+        category = cells[r].get(1, "").strip()
+        if category:
+            out.setdefault(category.casefold(), {
+                c: v.strip().casefold() for c, v in cells[r].items()
+                if c > 1 and v.strip().casefold() in ("mandatory", "forbid", "optional")})
+    return out
+
+
+def _tt_heading_row(cells):
+    """The row holding Mandatory / Optional / Conditionally mandatory for most columns."""
+    for r in sorted(cells)[:15]:
+        if r > 1 and sum(1 for v in cells[r].values() if norm(v) in TIKTOK_HEADINGS) >= 3:
+            return r
+    return None
+
+
+def _tt_number(value):
+    try:
+        return float(value.strip())
+    except (ValueError, AttributeError):
+        return None
+
+
+def _tt_check(cells, heading_row, dropdowns, styles, sheet_cells, notes):
+    """Check every data row of the TikTok Template sheet.
+    Returns (issues, rows checked, number of file-level issues)."""
+    labels = cells.get(heading_row - 1, {})
+    headings = cells.get(heading_row, {})
+    first_data = heading_row + 3                  # headings, instructions, TikTok's own example row
+    by_label = {}
+    for c in sorted(labels):
+        by_label.setdefault(norm(labels[c]), c)
+
+    def col(label, prefix=False):
+        key = norm(label)
+        if key in by_label:
+            return by_label[key]
+        if prefix:
+            for c in sorted(labels):
+                if norm(labels[c]).startswith(key):
+                    return c
+        return None
+
+    def name(c):
+        return f"{(labels.get(c) or '').strip() or num_to_col(c)} ({num_to_col(c)})"
+
+    issues = []
+
+    def add(r, sku, c, value, error, rule, warn=False, column=None):
+        issues.append({"_row": r or 0, "_col": c or 0, "_warn": warn,
+                       "Row": r or "", "SKU": sku, "Column": column or name(c),
+                       "Current Value": value, "Error": (WARNING_PREFIX + error) if warn else error,
+                       "Rule": rule})
+
+    # ---- columns the rules need
+    c_cat, c_name, c_sku, c_status = (col(x) for x in (TT_CATEGORY, TT_PRODUCT_NAME, TT_SELLER_SKU, TT_STATUS))
+    c_bid = col(TT_STARTING_BID)
+    c_pname, c_pval, c_pimg = col(TT_PRIMARY_NAME), col(TT_PRIMARY_VALUE), col(TT_PRIMARY_IMAGE)
+    c_sname, c_sval = col(TT_SECONDARY_NAME), col(TT_SECONDARY_VALUE)
+    c_repro_flag, c_repro = col(TT_REPRO_FLAG), col(TT_REPRO)
+    c_carc_flag, c_carc = col(TT_CARC_FLAG), col(TT_CARC)
+    c_danger, c_sds = col(TT_DANGEROUS, prefix=True), col(TT_SDS, prefix=True)
+    c_price = col(TT_PRICE, prefix=True)
+    c_dims = [col(x, prefix=True) for x in TT_WEIGHT_DIMS]
+    warehouses = [c for c in sorted(labels) if norm(labels[c]).startswith(norm(TT_WAREHOUSE_PREFIX))]
+    images = [c for c in sorted(labels) if TT_IMAGE_RE.match(norm(labels[c]))]
+
+    always = [(TT_CATEGORY, c_cat), (TT_PRODUCT_NAME, c_name), (TT_SELLER_SKU, c_sku), (TT_STATUS, c_status),
+              (TT_PRICE, c_price), (TT_PRIMARY_NAME, c_pname), (TT_PRIMARY_VALUE, c_pval),
+              (TT_PRIMARY_IMAGE, c_pimg), (TT_SECONDARY_NAME, c_sname), (TT_SECONDARY_VALUE, c_sval)]
+    always += list(zip(TT_WEIGHT_DIMS, c_dims))
+    for label, c in always:
+        if c is None:
+            add(None, "", None, "", "Column not found", "Column needed by the TikTok rules", column=label)
+    if not warehouses:
+        add(None, "", None, "", "Column not found", "At least one warehouse quantity column is needed",
+            column=f"{TT_WAREHOUSE_PREFIX} ... Warehouse")
+    for flag, flag_c, dep, dep_c in ((TT_REPRO_FLAG, c_repro_flag, TT_REPRO, c_repro),
+                                     (TT_CARC_FLAG, c_carc_flag, TT_CARC, c_carc),
+                                     (TT_DANGEROUS, c_danger, TT_SDS, c_sds)):
+        if flag_c is not None and dep_c is None:      # a category without these columns is fine
+            add(None, "", None, "", "Column not found", f"Needed when '{flag}' = Yes", column=dep)
+    if styles is None:
+        notes.append(f"No '{TIKTOK_STYLE_SHEET}' tab, so only the headings-row rules and the agreed "
+                     f"rules were applied (no category highlighting).")
+    file_level = len(issues)
+
+    heading_mandatory = [c for c, v in headings.items() if norm(v) == "mandatory" and c not in warehouses]
+    always_cols = [c for c in (c_sku, c_status) if c is not None]
+
+    def v(r, c):
+        return (cells.get(r, {}).get(c, "") or "") if c is not None else ""
+
+    def key(x):
+        return (x or "").strip().casefold()
+
+    rows = [r for r in sorted(cells) if r >= first_data and any(not is_blank(x) for x in cells[r].values())]
+
+    # ---- variation groups (same Product name on 2 or more rows)
+    by_product = {}
+    if c_name is not None:
+        for r in rows:
+            if not is_blank(v(r, c_name)):
+                by_product.setdefault(key(v(r, c_name)), []).append(r)
+    multi = {r for g in by_product.values() if len(g) > 1 for r in g}
+    by_primary = {}
+    for g in by_product.values():
+        if len(g) > 1:
+            for r in g:
+                if not is_blank(v(r, c_pname)) and not is_blank(v(r, c_pval)):
+                    by_primary.setdefault((key(v(r, c_name)), key(v(r, c_pname)), key(v(r, c_pval))), []).append(r)
+    needs_secondary = {r for g in by_primary.values() if len(g) > 1 for r in g}
+    by_variation = {}
+    for g in by_product.values():
+        for r in g:
+            by_variation.setdefault((key(v(r, c_name)), key(v(r, c_pval)), key(v(r, c_sval))), []).append(r)
+    duplicates = {r for g in by_variation.values() if len(g) > 1 for r in g}
+
+    # ---- dropdown lists (cached)
+    list_cache = {}
+
+    def allowed(c, source, category):
+        kind = source[0]
+        cache_key = (c, key(category) if kind == "category" else "")
+        if cache_key in list_cache:
+            return list_cache[cache_key]
+        values = None
+        if kind == "fixed":
+            values = [x.strip() for x in source[1]]
+        elif kind == "range":
+            _, sheet, c1, c2, r1, r2 = source
+            sc = sheet_cells(sheet)
+            if sc is not None:
+                values = [sc[r][cc].strip() for r in sorted(sc) if r >= r1 and (r2 is None or r <= r2)
+                          for cc in range(c1, c2 + 1) if sc[r].get(cc, "").strip()]
+        else:
+            _, sheet, key_col, value_col = source
+            sc = sheet_cells(sheet)
+            if sc is not None and category.strip():
+                values = [sc[r][value_col].strip() for r in sorted(sc)
+                          if key(sc[r].get(key_col)) == key(category) and sc[r].get(value_col, "").strip()]
+        result = {x.casefold() for x in values if x} if values else None
+        list_cache[cache_key] = result
+        return result
+
+    for r in rows:
+        sku = v(r, c_sku).strip()
+        flagged = set()
+
+        def need(c, rule):
+            if c is not None and c not in flagged and is_blank(v(r, c)):
+                flagged.add(c)
+                add(r, sku, c, v(r, c), "Must be filled in", rule)
+
+        def blank(c, rule):
+            if c is not None and not is_blank(v(r, c)):
+                add(r, sku, c, v(r, c), "Must be blank", rule)
+
+        def warn(c, error, rule):
+            add(r, sku, c, v(r, c), error, rule, warn=True)
+
+        category = v(r, c_cat).strip()
+        status = {}
+        if styles is not None and category:
+            status = styles.get(category.casefold())
+            if status is None:
+                add(r, sku, c_cat, category, "Category not found in template",
+                    f"The category must be listed in the template's '{TIKTOK_STYLE_SHEET}' tab")
+                status = {}
+
+        # Mandatory: headings row, category highlighting (red border), and the agreed extras
+        for c in heading_mandatory:
+            need(c, "Mandatory (headings row)")
+        for c, s in sorted(status.items()):
+            if s == "mandatory" and c not in warehouses:
+                need(c, f"Highlighted as mandatory for category '{category}'")
+        for c in always_cols:
+            need(c, f"{labels.get(c, '').strip()} is mandatory")
+
+        # Grey (Forbid) cells and Starting bid must be blank
+        required = set(heading_mandatory) | set(always_cols)
+        for c, s in sorted(status.items()):
+            if s == "forbid" and c not in required:
+                blank(c, f"Grey (Forbid) for category '{category}'")
+        blank(c_bid, "Starting bid must always be blank")
+
+        # Warehouses: at least one filled (grey ones excluded), and every filled quantity is 0
+        if warehouses:
+            usable = [c for c in warehouses if status.get(c) != "forbid"]
+            if usable and all(is_blank(v(r, c)) for c in usable):
+                add(r, sku, usable[0], "", "At least one warehouse quantity must be filled in",
+                    "Every SKU needs at least one warehouse", column=" / ".join(name(c) for c in usable))
+            for c in warehouses:
+                if not is_blank(v(r, c)) and _tt_number(v(r, c)) != 0:
+                    add(r, sku, c, v(r, c), "Must be 0", "Warehouse quantity must be 0")
+
+        # CA prop 65 and dangerous goods
+        for flag_c, dep_c, label in ((c_repro_flag, c_repro, TT_REPRO_FLAG), (c_carc_flag, c_carc, TT_CARC_FLAG)):
+            answer = key(v(r, flag_c))
+            if answer == "yes":
+                need(dep_c, f"{label} = Yes")
+            elif answer == "no":
+                blank(dep_c, f"{label} = No (grey)")
+        if key(v(r, c_danger)) == "yes":
+            need(c_sds, "Dangerous goods = Yes")
+
+        # Variations
+        if r in multi:
+            for c in (c_pname, c_pval, c_pimg):
+                need(c, "Same Product name on 2 or more rows")
+        if r in needs_secondary:
+            for c in (c_sname, c_sval):
+                need(c, "Same Product name and primary variation name/value on 2 or more rows")
+        if r in duplicates:
+            add(r, sku, c_name, " | ".join(v(r, c) for c in (c_name, c_pval, c_sval)), "Duplicate variation",
+                "Product name, primary variation value and secondary variation value must not all repeat",
+                column="Product name / Primary variation value / Secondary variation value")
+
+        # Dropdowns: a filled cell must use a value from its list
+        for c, source in sorted(dropdowns.items()):
+            value = v(r, c)
+            if is_blank(value):
+                continue
+            values = allowed(c, source, category)
+            if values and value.strip().casefold() not in values:
+                add(r, sku, c, value, "Not in the dropdown list", "Value must be chosen from the template's dropdown")
+
+        # Yellow warnings (format checks)
+        if c_sku is not None and len(sku) > TT_MAX_SKU_LEN:
+            warn(c_sku, f"Longer than {TT_MAX_SKU_LEN} characters", "Seller SKU length")
+        for c in (c_pname, c_sname):
+            if c is not None and len(v(r, c).strip()) > TT_MAX_VARIATION_NAME_LEN:
+                warn(c, f"Longer than {TT_MAX_VARIATION_NAME_LEN} characters", "Variation name length")
+        for c in c_dims:
+            if c is not None and not is_blank(v(r, c)):
+                n = _tt_number(v(r, c))
+                if n is None or n <= 0:
+                    warn(c, "Must be a number greater than 0", "Package weight and dimensions")
+        if c_price is not None and not is_blank(v(r, c_price)):
+            n = _tt_number(v(r, c_price))
+            if n is None or not TT_PRICE_MIN <= n <= TT_PRICE_MAX:
+                warn(c_price, f"Must be a number between {TT_PRICE_MIN} and {TT_PRICE_MAX:,}", "Retail price range")
+        for c in images:
+            value = v(r, c).strip()
+            if value and not value.casefold().startswith(("http://", "https://")):
+                warn(c, "Must start with http:// or https://", "Image URL format")
+
+    issues.sort(key=lambda i: (i["_row"], i["_col"]))
+    return issues, rows, file_level
+
+
+def validate_tiktok(source, name):
+    """Validate one TikTok Shop masterfile. Returns the same shape as validate_walmart, plus
+    'total_warnings'; warnings are in 'errors' too, with an Error text starting 'Warning: '."""
+    notes = []
+    with zipfile.ZipFile(source) as z:
+        paths = sheet_paths(z)
+        sst = shared_strings(z)
+        cache = {}
+
+        def sheet_cells(sheet):
+            if sheet not in paths:
+                return None
+            if sheet not in cache:
+                cache[sheet] = {r: c for r, _, c in read_rows(z.read(paths[sheet]).decode("utf-8"), sst)}
+            return cache[sheet]
+
+        order = ([TIKTOK_SHEET] if TIKTOK_SHEET in paths else []) + [s for s in paths if s != TIKTOK_SHEET]
+        sheet = heading_row = None
+        for s in order:
+            heading_row = _tt_heading_row(sheet_cells(s))
+            if heading_row:
+                sheet = s
+                break
+        if sheet is None:
+            raise ValueError("no 'Mandatory / Optional' headings row found; is this a TikTok Shop template?")
+        if sheet != TIKTOK_SHEET:
+            notes.append(f"No '{TIKTOK_SHEET}' tab, so the tab '{sheet}' was checked.")
+        dropdowns = _tt_dropdowns(z.read(paths[sheet]).decode("utf-8"))
+        style_cells = sheet_cells(TIKTOK_STYLE_SHEET)
+        styles = _tt_styles(style_cells) if style_cells is not None else None
+        issues, rows, file_level = _tt_check(sheet_cells(sheet), heading_row, dropdowns, styles, sheet_cells, notes)
+
+    error_rows = {i["_row"] for i in issues if not i["_warn"] and i["_row"]}
+    total_errors = sum(1 for i in issues if not i["_warn"])
+    yellow = [n for n, i in enumerate(issues) if i["_warn"]]
+    errors = [{k: i[k] for k in TIKTOK_COLUMNS} for i in issues]
+    stem, _ = os.path.splitext(os.path.basename(name))
+    result = {
+        "kind": "validate",
+        "name": os.path.basename(name),
+        "stem": stem,
+        "skus_checked": len(rows),
+        "skus_passed": len(rows) - len(error_rows),
+        "skus_with_errors": len(error_rows),
+        "total_errors": total_errors,
+        "total_warnings": len(yellow),
+        "file_level_errors": file_level,
+        "errors": errors,
+        "notes": notes,
+    }
+    summary_rows = [["Masterfile", result["name"]],
+                    ["SKUs checked", result["skus_checked"]],
+                    ["SKUs passed", result["skus_passed"]],
+                    ["SKUs with errors", result["skus_with_errors"]],
+                    ["Total errors", result["total_errors"]],
+                    ["Warnings (yellow, not counted as errors)", result["total_warnings"]]]
+    if file_level:
+        summary_rows.append(["of which column not found", file_level])
+    summary_rows += [["Note", n] for n in notes]
+    result["report_xlsx"] = report_xlsx(summary_rows, errors, TIKTOK_COLUMNS, TIKTOK_WIDTHS, yellow_rows=yellow)
+    return result
+
+
+VALIDATORS = {"walmart": validate_walmart, "ebay": validate_ebay, "tiktok": validate_tiktok}
 EBAY_CLI_REGIONS = {r.split()[-1].lower(): r for r in EBAY_RULES}     # "us" -> "eBay US"
 
 
@@ -1319,7 +1748,8 @@ def validate_file(path, args):
         print(f"  Note: {note}")
     for e in result["errors"][:args.top]:
         if "Rule" in e:
-            print(f"    {e['Tab']} row {e['Row']} {e['SKU']}: {e['Column']} - {e['Error']} [{e['Rule']}]")
+            tab = f"{e['Tab']} " if "Tab" in e else ""
+            print(f"    {tab}row {e['Row']} {e['SKU']}: {e['Column']} - {e['Error']} [{e['Rule']}]")
         else:
             print(f"    row {e['Row']} {e['SKU']}: {e['Column']} - {e['Error']} (expected: {e['Expected Value']})")
     print(f"  Saved {out}")
@@ -1353,8 +1783,9 @@ def split_file(path, args):
 def main():
     parser = argparse.ArgumentParser(description="Split masterfiles into Complete and Incomplete SKUs "
                                                  "using the template's mandatory (red) fields, or "
-                                                 "validate Walmart / eBay masterfiles (--marketplace walmart, "
-                                                 "--marketplace ebay --region us|uk|de|au).")
+                                                 "validate Walmart / eBay / TikTok masterfiles (--marketplace "
+                                                 "walmart, --marketplace ebay --region us|uk|de|au, "
+                                                 "--marketplace tiktok).")
     parser.add_argument("files", nargs="*", help="masterfile .xlsx paths")
     parser.add_argument("-m", "--marketplace", choices=sorted(list(SPLITTERS) + list(VALIDATORS)),
                         default="mirakl", help="which template rules to use (default: mirakl)")

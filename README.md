@@ -1,6 +1,6 @@
 # Masterfile Splitter
 
-Splits a marketplace masterfile (.xlsx) into **Complete** and **Incomplete** SKUs (Mirakl, Target), or validates it and lists every error (Walmart US, eBay US/UK/DE/AU). It runs as a Streamlit web app (`app.py`) or from the command line (`split_masterfile.py`, which holds the splitters and the Walmart validator). The engine uses only the Python standard library.
+Splits a marketplace masterfile (.xlsx) into **Complete** and **Incomplete** SKUs (Mirakl, Target), or validates it and lists every error (Walmart US, eBay US/UK/DE/AU, TikTok). It runs as a Streamlit web app (`app.py`) or from the command line (`split_masterfile.py`, which holds the splitters and the Walmart validator). The engine uses only the Python standard library.
 
 ## Marketplaces
 
@@ -12,7 +12,8 @@ The app opens with a **Marketplace** dropdown. Each marketplace has its own spli
 | Target | Built, see "How it decides (Target)" |
 | Walmart US | Built as a validator, see "Walmart US validator" |
 | eBay (US, UK, DE, AU) | Built as a validator, see "eBay validator" |
-| Bol, cDiscount, Zalando, Allegro, OTTO, TikTok, Noon, Walmart CA, Mercado Libre | In the dropdown, logic not built yet |
+| TikTok | Built as a validator, see "TikTok validator" |
+| Bol, cDiscount, Zalando, Allegro, OTTO, Noon, Walmart CA, Mercado Libre | In the dropdown, logic not built yet |
 
 The marketplace list is at the top of `app.py`. To build one, write its splitter function and set it as that marketplace's `splitter` in `MARKETPLACES`. Until then the app shows "not built yet" for it.
 
@@ -88,6 +89,38 @@ Every other column is optional.
 
 The rules are in `EBAY_COMMON` and `EBAY_REGIONS` in the "eBay validator" section of `split_masterfile.py`.
 
+## TikTok validator
+
+Every TikTok Shop template follows the same logic, so the rules are read from each uploaded file. The file is never changed.
+
+- **How it reads the file:** it uses the **Template** tab. The headings row is the one holding Mandatory / Optional / Conditionally mandatory; column names are in the row above it. Data starts 3 rows below the headings, after the instructions row and TikTok's own example row (row 7 in the standard template).
+- **Highlighting:** the hidden **HiddenStyle** tab lists, for each category, which columns are Mandatory (red border when blank) or Forbid (grey). The row's Category decides which line applies.
+- **Which rows:** every data row that has any value is checked.
+- **Blank cells:** a cell holding only spaces counts as blank.
+
+**Errors**
+
+| Rule | What's checked |
+|---|---|
+| Mandatory | Columns headed *Mandatory*, columns highlighted for the row's category, plus Seller SKU and Product Status |
+| Grey (Forbid) | Must be blank |
+| Starting bid | Must always be blank |
+| Warehouses | At least one "Quantity in … Warehouse" filled, and every filled quantity must be 0 |
+| CA prop 65: repro. chems | Yes → Reprotoxic chemicals filled; No → Reprotoxic chemicals blank |
+| CA prop 65: carcinogens | Yes → Carcinogen filled; No → Carcinogen blank |
+| Dangerous goods | Yes → Safety Data Sheet (SDS) filled |
+| Variations | Same Product name on 2+ rows → Primary variation name, value and image 1 needed on those rows. Same Product name and primary name/value on 2+ rows → Secondary variation name and value needed |
+| Duplicate variation | Same Product name, primary variation value and secondary variation value on 2+ rows |
+| Dropdowns | A filled dropdown cell must use a value from its list (fixed lists and per-category lists, including ones that allow custom values) |
+| Unknown category | "Category not found in template"; the other rules still apply |
+| Missing columns | "Column not found" for a column the rules need |
+
+**Yellow warnings** (listed in yellow, not counted as errors): Seller SKU over 100 characters, variation names over 20 characters, package weight/dimensions not greater than 0, Retail Price outside 0.01–7,600, image URLs not starting with http:// or https://.
+
+**Output:** a summary (SKUs checked, SKUs passed, SKUs with errors, total errors, warnings), an error table (Row, SKU, Column, Current Value, Error, Rule) with warnings in yellow, and the same report as `<name> - Error Report.xlsx`.
+
+The fixed rules are the `TT_*` settings in the "TikTok validator" section of `split_masterfile.py`.
+
 ## How it decides (Target)
 
 This works for any Target item-type file, whatever the item type or data. The rules are applied to each uploaded file's own headers.
@@ -144,12 +177,13 @@ python split_masterfile.py --marketplace target "Item Type Template Dietary Supp
 python split_masterfile.py -l files.txt
 python split_masterfile.py --marketplace walmart "Walmart-Full-Swanson-22 SKUs-Updated.xlsx" -o reports
 python split_masterfile.py --marketplace ebay --region uk "eBay UK masterfile.xlsx" -o reports
+python split_masterfile.py --marketplace tiktok "TTS-Full-Prompt Template.xlsx" -o reports
 ```
 
 | Option | Description |
 |---|---|
 | `files` | One or more masterfile paths |
-| `-m`, `--marketplace` | `mirakl` (default), `target`, `walmart` or `ebay` (validators write an error report) |
+| `-m`, `--marketplace` | `mirakl` (default), `target`, `walmart`, `ebay` or `tiktok` (validators write an error report) |
 | `-r`, `--region` | eBay region: `us`, `uk`, `de` or `au` (required with `ebay`) |
 | `-l`, `--list-file` | Text file with one masterfile path per line (`#` lines ignored) |
 | `-o`, `--out-dir` | Output folder (default `split_output`) |
