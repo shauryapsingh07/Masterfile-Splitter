@@ -1,6 +1,6 @@
 # Masterfile Splitter
 
-Splits a marketplace masterfile (.xlsx) into **Complete** and **Incomplete** SKUs (Mirakl, Target), or validates it and lists every error (Walmart US, eBay US/UK/DE/AU, TikTok). It runs as a Streamlit web app (`app.py`) or from the command line (`split_masterfile.py`, which holds the splitters and the Walmart validator). The engine uses only the Python standard library.
+Splits a marketplace masterfile (.xlsx) into **Complete** and **Incomplete** SKUs. For Walmart US, eBay (US/UK/DE/AU) and TikTok it also validates every value and gives an error report. It runs as a Streamlit web app (`app.py`) or from the command line (`split_masterfile.py`, which holds every marketplace's rules). The engine uses only the Python standard library.
 
 ## Marketplaces
 
@@ -10,16 +10,16 @@ The app opens with a **Marketplace** dropdown. Each marketplace has its own spli
 |---|---|
 | Mirakl (e.g. Tesco UK, Macy's) | Built, see "How it decides (Mirakl)" |
 | Target | Built, see "How it decides (Target)" |
-| Walmart US | Built as a validator, see "Walmart US validator" |
-| eBay (US, UK, DE, AU) | Built as a validator, see "eBay validator" |
-| TikTok | Built as a validator, see "TikTok validator" |
+| Walmart US | Built (split + error report), see "Walmart US validator" |
+| eBay (US, UK, DE, AU) | Built (split + error report), see "eBay validator" |
+| TikTok | Built (split + error report), see "TikTok validator" |
 | Bol, cDiscount, Zalando, Allegro, OTTO, Noon, Walmart CA, Mercado Libre | In the dropdown, logic not built yet |
 
 The marketplace list is at the top of `app.py`. To build one, write its splitter function and set it as that marketplace's `splitter` in `MARKETPLACES`. Until then the app shows "not built yet" for it.
 
 ## Walmart US validator
 
-The validator checks a Walmart masterfile and reports every error. It never changes or splits the file.
+The validator checks a Walmart masterfile, reports every error, and splits it into Complete and Incomplete (see "Complete / Incomplete for Walmart, eBay and TikTok"). The uploaded file itself is never changed.
 
 - **How it reads the file:** columns are found by header name (the header row is the one with "SKU" above the technical name "sku"), so their position doesn't matter. A "(+)" in a header is optional when matching.
 - **Which rows:** only rows that contain a SKU are checked, starting below the descriptions row.
@@ -121,6 +121,18 @@ Every TikTok Shop template follows the same logic, so the rules are read from ea
 
 The fixed rules are the `TT_*` settings in the "TikTok validator" section of `split_masterfile.py`.
 
+## Complete / Incomplete for Walmart, eBay and TikTok
+
+These three marketplaces are split with exactly the validation rules above, the same way Mirakl and Target are split:
+
+- **Complete:** the SKU has no errors. TikTok's yellow warnings don't count as errors.
+- **Incomplete:** the SKU has at least one error. The **Missing Attributes** column lists only the mandatory fields that are blank. If a SKU has other errors but no blank fields (a wrong fixed value, a value outside a dropdown, a field that must be blank), the column says **No missing fields - see error report**.
+- **Column not found:** if a listed column (or Walmart section) is missing from the whole file, every SKU is Incomplete and that column is listed as missing for each one.
+- **Walmart:** both tabs (Product Content And Site Exp and Trade Item Configurations) are kept in both files, each holding only that file's SKUs. A SKU with an error in either tab is Incomplete in both tabs.
+- **Rows without a SKU** (Walmart, eBay) aren't checked, so they're left out of both files and counted in a note.
+
+Each file gives four downloads: `<name> - Complete.xlsx`, `<name> - Incomplete.xlsx`, `<name> - Summary.csv` and the error report. eBay file names also include the region, for example `<name> - eBay UK - Complete.xlsx`. The template rows above the first SKU (headers, instructions, TikTok's example row) are kept unchanged, and SKU rows are renumbered from the first data row.
+
 ## How it decides (Target)
 
 This works for any Target item-type file, whatever the item type or data. The rules are applied to each uploaded file's own headers.
@@ -183,7 +195,7 @@ python split_masterfile.py --marketplace tiktok "TTS-Full-Prompt Template.xlsx" 
 | Option | Description |
 |---|---|
 | `files` | One or more masterfile paths |
-| `-m`, `--marketplace` | `mirakl` (default), `target`, `walmart`, `ebay` or `tiktok` (validators write an error report) |
+| `-m`, `--marketplace` | `mirakl` (default), `target`, `walmart`, `ebay` or `tiktok` (these three also write an error report) |
 | `-r`, `--region` | eBay region: `us`, `uk`, `de` or `au` (required with `ebay`) |
 | `-l`, `--list-file` | Text file with one masterfile path per line (`#` lines ignored) |
 | `-o`, `--out-dir` | Output folder (default `split_output`) |

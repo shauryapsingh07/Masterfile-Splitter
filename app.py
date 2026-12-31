@@ -174,18 +174,17 @@ XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 bundle = io.BytesIO()
 with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as z:
     for res in results:
+        for key, filename in output_names(res).items():
+            z.writestr(filename, res[key])
         if VALIDATOR:
             z.writestr(report_name(res), res["report_xlsx"])
-        else:
-            for key, filename in output_names(res).items():
-                z.writestr(filename, res[key])
 
 plural = "s" if len(results) > 1 else ""
 total = sum(r["skus_checked"] if VALIDATOR else r["total"] for r in results)
 st.download_button(
-    f"Download all {'error reports' if VALIDATOR else 'outputs'} ({len(results)} file{plural}, {total} SKUs) as .zip",
+    f"Download all outputs ({len(results)} file{plural}, {total} SKUs) as .zip",
     bundle.getvalue(),
-    file_name="masterfile_error_reports.zip" if VALIDATOR else "masterfile_split_outputs.zip",
+    file_name="masterfile_split_outputs.zip",
     mime="application/zip",
     type="primary",
 )
@@ -208,8 +207,22 @@ if VALIDATOR:
                        "they are at the top of the error table.")
         for note in res["notes"]:
             st.info(note)
-        st.download_button("Error report (.xlsx)", res["report_xlsx"], file_name=report_name(res),
-                           mime=XLSX_MIME, key=f"r-{res['name']}")
+
+        # Complete / Incomplete split, using the same rules (any error -> Incomplete)
+        pct = (lambda n: f"{100.0 * n / res['total']:.1f}%") if res["total"] else (lambda n: "0%")
+        s1, s2 = st.columns(2)
+        s1.metric("Complete SKUs", f"{res['complete']:,}", pct(res["complete"]), delta_color="off")
+        s2.metric("Incomplete SKUs", f"{res['incomplete']:,}", pct(res["incomplete"]), delta_color="off")
+        names = output_names(res)
+        d1, d2, d3, d4 = st.columns(4)
+        d1.download_button("Complete SKUs (.xlsx)", res["complete_xlsx"], file_name=names["complete_xlsx"],
+                           mime=XLSX_MIME, key=f"vc-{res['name']}", use_container_width=True)
+        d2.download_button("Incomplete SKUs (.xlsx)", res["incomplete_xlsx"], file_name=names["incomplete_xlsx"],
+                           mime=XLSX_MIME, key=f"vi-{res['name']}", use_container_width=True)
+        d3.download_button("Summary report (.csv)", res["summary_csv"], file_name=names["summary_csv"],
+                           mime="text/csv", key=f"vs-{res['name']}", use_container_width=True)
+        d4.download_button("Error report (.xlsx)", res["report_xlsx"], file_name=report_name(res),
+                           mime=XLSX_MIME, key=f"r-{res['name']}", use_container_width=True)
         if res["errors"]:
             text_cols = ("Row", "Current Value", "Expected Value")
             table = [{k: (str(v) if k in text_cols else v) for k, v in e.items()} for e in res["errors"]]

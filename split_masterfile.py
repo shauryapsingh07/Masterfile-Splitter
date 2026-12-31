@@ -15,8 +15,8 @@ Two kinds of template are supported (pick with --marketplace):
 A SKU is Complete when every mandatory cell in its row has something in it.
 Cell values are never changed, and any non-blank entry counts as filled.
 
-The same file also holds the Walmart validator (--marketplace walmart). It does not split;
-it writes an error report and never changes the masterfile. Columns are found by header
+The same file also holds the Walmart validator (--marketplace walmart). It writes an error
+report and never changes the masterfile. Columns are found by header
 name, only rows with a SKU are checked, and cells holding only spaces count as blank.
 
   Trade Item Configurations (checked only if the tab exists):
@@ -46,6 +46,11 @@ And the TikTok Shop validator (--marketplace tiktok). It reads the rules from ea
 template: the Mandatory headings row, the hidden HiddenStyle tab (red border = required,
 grey = must be blank, per category) and the dropdown lists, plus the agreed TT_* rules.
 Format checks are reported as yellow warnings that don't count as errors.
+
+Walmart, eBay and TikTok are also split into Complete / Incomplete / Summary files with those
+same rules: any error -> Incomplete (warnings don't count); "Missing Attributes" lists only blank
+mandatory fields, or "No missing fields - see error report"; a column missing from the whole file
+makes every SKU Incomplete; Walmart keeps both tabs, each with only that file's SKUs.
 
 Used two ways:
     * command line:  python split_masterfile.py "Tesco UK All Catalog.xlsx" -o split
@@ -427,26 +432,28 @@ def text_cell(ref, text, style=None):
     return f'<c r="{ref}" t="inlineStr"{s}><is><t xml:space="preserve">{esc}</t></is></c>'
 
 
-def build_sheet(prefix, header_rows, data_rows, suffix, last_col, missing=None):
-    """Reassemble the data sheet with the given SKU rows renumbered from row 3.
-    missing: list of 'Missing Attributes' texts (one per data row) for the Incomplete file."""
+def build_sheet(prefix, header_rows, data_rows, suffix, last_col, missing=None,
+                first_data=HEADER_ROWS + 1, label_rows=None):
+    """Reassemble the data sheet with the given SKU rows renumbered from row first_data (default 3).
+    missing: list of 'Missing Attributes' texts (one per data row) for the Incomplete file.
+    label_rows: header rows that get the 'Missing Attributes' heading (default: every header row)."""
     extra_col = last_col + 1 if missing is not None else None
     parts = []
     for r, row_xml in header_rows:
-        if extra_col:
+        if extra_col and (label_rows is None or r in label_rows):
             last = list(CELL_RE.finditer(row_xml))
             style = attrs(last[-1].group(1)).get("s") if last else None
             row_xml = append_cell(renumber(row_xml, r, drop_spans=True),
                                   text_cell(f"{num_to_col(extra_col)}{r}", MISSING_HEADER, style))
         parts.append(row_xml)
     for i, row_xml in enumerate(data_rows):
-        new_r = HEADER_ROWS + 1 + i
+        new_r = first_data + i
         row_xml = renumber(row_xml, new_r, drop_spans=bool(extra_col))
         if extra_col:
             row_xml = append_cell(row_xml, text_cell(f"{num_to_col(extra_col)}{new_r}", missing[i]))
         parts.append(row_xml)
 
-    last_row = HEADER_ROWS + len(data_rows)
+    last_row = max(first_data - 1 + len(data_rows), 1)
     end_col = num_to_col(extra_col or last_col)
 
     def new_dim(m):
@@ -467,10 +474,16 @@ def build_sheet(prefix, header_rows, data_rows, suffix, last_col, missing=None):
 
 def xlsx_bytes(src, replace_name, replace_text):
     """Copy every part of the source workbook unchanged, except the one replaced sheet."""
+    return xlsx_bytes_many(src, {replace_name: replace_text})
+
+
+def xlsx_bytes_many(src, replacements):
+    """Copy every part of the source workbook unchanged, except the replaced sheets {zip path: xml text}."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
         for info in src.infolist():
-            data = replace_text.encode("utf-8") if info.filename == replace_name else src.read(info.filename)
+            data = (replacements[info.filename].encode("utf-8") if info.filename in replacements
+                    else src.read(info.filename))
             zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = info.external_attr
@@ -593,6 +606,8 @@ SPLITTERS = {"mirakl": split_workbook, "target": split_target}
 
 def output_names(result):
     stem, ext = result["stem"], result["ext"]
+    if result.get("region"):                       # eBay: say which region's rules were used
+        stem = f"{stem} - {result['region']}"
     return {"complete_xlsx": f"{stem} - Complete{ext}",
             "incomplete_xlsx": f"{stem} - Incomplete{ext}",
             "summary_csv": f"{stem} - Summary.csv"}
@@ -1123,12 +1138,15 @@ def validate_walmart(source, name):
         if PRODUCT_TAB not in paths:
             raise ValueError(f"no '{PRODUCT_TAB}' tab (tabs: {', '.join(paths)}); is this a Walmart masterfile?")
         sst = shared_strings(z)
+        trade = None
         if TRADE_TAB in paths:
-            check_trade(WalmartTab(z, paths, sst, TRADE_TAB), report)
+            trade = WalmartTab(z, paths, sst, TRADE_TAB)
+            check_trade(trade, report)
         else:
             report.notes.append(f"No '{TRADE_TAB}' tab in this file, so it was not checked.")
         product = WalmartTab(z, paths, sst, PRODUCT_TAB)
         check_product(product, GreyCells(z, paths, sst, product, report.notes), report)
+    split_tabs = [_walmart_split_info(t) for t in (product, trade) if t is not None]
 
     skus = {k: v for k, v in report.skus.items() if k}
     with_errors = sum(1 for v in skus.values() if v)
@@ -1155,7 +1173,15 @@ def validate_walmart(source, name):
         summary_rows.append(["of which column/section not found", file_level])
     summary_rows += [["Note", n] for n in report.notes]
     result["report_xlsx"] = report_xlsx(summary_rows, report.errors)
-    return result
+    return add_split_outputs(source, result, split_tabs, "Walmart US")
+
+
+def _walmart_split_info(tab):
+    """What add_split_outputs needs to split one Walmart tab by its SKU rows."""
+    first = tab.header_row + 3                     # below the technical-name and description rows
+    return {"tab": tab.name, "path": tab.path, "first_data": first, "label_row": tab.header_row,
+            "rows": tab.sku_rows, "sku": {r: tab.sku(r) for r in tab.sku_rows},
+            "skipped": _rows_without_sku(tab.cells, first, tab.sku_rows)}
 
 
 def report_name(result):
@@ -1311,7 +1337,11 @@ def validate_ebay(source, name, region):
         summary_rows.append(["of which column not found", file_level])
     summary_rows += [["Note", n] for n in notes]
     result["report_xlsx"] = report_xlsx(summary_rows, errors, EBAY_COLUMNS, EBAY_WIDTHS)
-    return result
+    first = header_row + 1
+    split = {"tab": None, "path": paths[sheet], "first_data": first, "label_row": header_row,
+             "rows": sku_rows, "sku": {r: cells[r][sku_col].strip() for r in sku_rows},
+             "skipped": _rows_without_sku(cells, first, sku_rows)}
+    return add_split_outputs(source, result, [split], region)
 
 
 # ================================================================ TikTok validator
@@ -1434,7 +1464,7 @@ def _tt_number(value):
 
 def _tt_check(cells, heading_row, dropdowns, styles, sheet_cells, notes):
     """Check every data row of the TikTok Template sheet.
-    Returns (issues, rows checked, number of file-level issues)."""
+    Returns (issues, rows checked, number of file-level issues, {row: Seller SKU})."""
     labels = cells.get(heading_row - 1, {})
     headings = cells.get(heading_row, {})
     first_data = heading_row + 3                  # headings, instructions, TikTok's own example row
@@ -1657,7 +1687,7 @@ def _tt_check(cells, heading_row, dropdowns, styles, sheet_cells, notes):
                 warn(c, "Must start with http:// or https://", "Image URL format")
 
     issues.sort(key=lambda i: (i["_row"], i["_col"]))
-    return issues, rows, file_level
+    return issues, rows, file_level, {r: v(r, c_sku).strip() for r in rows}
 
 
 def validate_tiktok(source, name):
@@ -1690,7 +1720,9 @@ def validate_tiktok(source, name):
         dropdowns = _tt_dropdowns(z.read(paths[sheet]).decode("utf-8"))
         style_cells = sheet_cells(TIKTOK_STYLE_SHEET)
         styles = _tt_styles(style_cells) if style_cells is not None else None
-        issues, rows, file_level = _tt_check(sheet_cells(sheet), heading_row, dropdowns, styles, sheet_cells, notes)
+        issues, rows, file_level, sku_of = _tt_check(sheet_cells(sheet), heading_row, dropdowns, styles,
+                                                      sheet_cells, notes)
+        sheet_path = paths[sheet]
 
     error_rows = {i["_row"] for i in issues if not i["_warn"] and i["_row"]}
     total_errors = sum(1 for i in issues if not i["_warn"])
@@ -1720,6 +1752,117 @@ def validate_tiktok(source, name):
         summary_rows.append(["of which column not found", file_level])
     summary_rows += [["Note", n] for n in notes]
     result["report_xlsx"] = report_xlsx(summary_rows, errors, TIKTOK_COLUMNS, TIKTOK_WIDTHS, yellow_rows=yellow)
+    split = {"tab": None, "path": sheet_path, "first_data": heading_row + 3, "label_row": heading_row - 1,
+             "rows": rows, "sku": sku_of, "skipped": 0}       # every row with data is checked
+    return add_split_outputs(source, result, [split], "TikTok")
+
+
+# ================================================================ Complete / Incomplete for validators
+# Walmart US, eBay and TikTok are split like Mirakl and Target, using their own validation rules:
+#   * a SKU with any error goes to Incomplete (TikTok's yellow warnings don't count)
+#   * a column missing from the whole file ("Column not found") makes every SKU Incomplete
+#   * Walmart: a SKU with an error in either tab is Incomplete, and both tabs are split by SKU
+#   * the Incomplete file gets a "Missing Attributes" column listing the blank mandatory fields;
+#     a SKU with only other problems gets NO_MISSING_TEXT (the details are in the error report)
+
+NO_MISSING_TEXT = "No missing fields - see error report"
+COLUMN_LETTERS_RE = re.compile(r"\s\(([A-Z]{1,3})\)(?=$|\s/)")      # the " (AB)" after a column name
+
+
+def _column_label(text):
+    """'Brand (AO)' -> ('Brand', 'AO'); 'States (X) / ZIP Codes (Y)' -> ('States / ZIP Codes', 'X/Y')."""
+    text = str(text or "")
+    return COLUMN_LETTERS_RE.sub("", text).strip(), "/".join(COLUMN_LETTERS_RE.findall(text))
+
+
+def _is_missing(error):
+    error = str(error or "")
+    return "must be filled in" in error.casefold() or error in ("Column not found", "Section not found")
+
+
+def _rows_without_sku(cells, first_data, rows):
+    """Rows below the headers that hold data but no SKU (left out of both output files)."""
+    keep = set(rows)
+    return sum(1 for r in cells if r >= first_data and r not in keep
+               and any(not is_blank(x) for x in cells[r].values()))
+
+
+def add_split_outputs(source, result, sheets, rules_name):
+    """Add complete_xlsx, incomplete_xlsx, summary_csv and the Complete/Incomplete counts to a
+    validator result. sheets: list of dicts with keys tab (as in the errors' 'Tab', or None), path,
+    first_data, label_row, rows (checked row numbers), sku ({row: SKU}) and skipped (rows left out).
+    The first sheet is the one counted in the summary."""
+    errors = [e for e in result["errors"] if not str(e.get("Error", "")).startswith(WARNING_PREFIX)]
+    file_missing = []
+    by_row, bad_skus = {}, set()
+    for e in errors:
+        if e["Row"] == "":
+            file_missing.append(_column_label(e["Column"]))
+            continue
+        by_row.setdefault((e.get("Tab"), e["Row"]), []).append(e)
+        if e.get("SKU"):
+            bad_skus.add(e["SKU"])
+    several_tabs = len(sheets) > 1
+
+    counts, letters_of, plans = Counter(), {}, []
+    for s in sheets:
+        complete, incomplete, missing = [], [], {}
+        for r in s["rows"]:
+            here = by_row.get((s["tab"], r), [])
+            if not (file_missing or here or (several_tabs and s["sku"].get(r, "") in bad_skus)):
+                complete.append(r)
+                continue
+            names = []
+            for label, letters in file_missing + [_column_label(e["Column"]) for e in here if _is_missing(e["Error"])]:
+                if label not in names:
+                    names.append(label)
+                    letters_of.setdefault((s["tab"], label), letters)
+                    counts[(s["tab"], label)] += 1
+            incomplete.append(r)
+            missing[r] = ", ".join(names) if names else NO_MISSING_TEXT
+        plans.append((complete, incomplete, missing))
+
+    with zipfile.ZipFile(source) as z:
+        complete_parts, incomplete_parts = {}, {}
+        for s, (complete, incomplete, missing) in zip(sheets, plans):
+            prefix, row_xmls, suffix = split_sheet_xml(z.read(s["path"]).decode("utf-8"))
+            rows, prev = {}, 0
+            for row_xml in row_xmls:
+                prev = row_number(row_xml, prev)
+                rows[prev] = row_xml
+            header = [(r, rows[r]) for r in sorted(rows) if r < s["first_data"]]
+            used = [x for _, x in header] + [rows[r] for r in complete + incomplete if r in rows]
+            last_col = max([1] + [c for x in used for c, _, _ in _cells(x)])
+            complete_parts[s["path"]] = build_sheet(
+                prefix, header, [rows[r] for r in complete if r in rows], suffix, last_col,
+                first_data=s["first_data"])
+            incomplete_parts[s["path"]] = build_sheet(
+                prefix, header, [rows[r] for r in incomplete if r in rows], suffix, last_col,
+                [missing[r] for r in incomplete if r in rows], first_data=s["first_data"],
+                label_rows={s["label_row"]})
+        result["complete_xlsx"] = xlsx_bytes_many(z, complete_parts)
+        result["incomplete_xlsx"] = xlsx_bytes_many(z, incomplete_parts)
+
+    first_tab = sheets[0]["tab"]
+    complete, incomplete, _ = plans[0]
+    notes = list(result.get("notes", []))
+    for s in sheets:
+        if s.get("skipped"):
+            where = f" in '{s['tab']}'" if several_tabs else ""
+            notes.append(f"{s['skipped']} row(s){where} have data but no SKU, so they were left out of both files.")
+    _, ext = os.path.splitext(result["name"])
+    result.update({
+        "ext": ext or ".xlsx",
+        "rules": rules_name,
+        "total": len(complete) + len(incomplete),
+        "complete": len(complete),
+        "incomplete": len(incomplete),
+        "missing_counts": [
+            {"attribute": label + (f" [{tab}]" if several_tabs and tab != first_tab else ""),
+             "column": letters_of[(tab, label)], "code": "", "skus": n}
+            for (tab, label), n in counts.most_common()],
+    })
+    result["summary_csv"] = summary_csv({**result, "blank_rows": 0, "warnings": notes}).encode("utf-8")
     return result
 
 
@@ -1735,15 +1878,20 @@ def validate_file(path, args):
     else:
         result = VALIDATORS[args.marketplace](path, path)
     os.makedirs(args.out_dir, exist_ok=True)
-    out = os.path.join(args.out_dir, report_name(result))
-    if os.path.abspath(out) == os.path.abspath(path):
-        raise ValueError("output would overwrite the input file; choose another --out-dir")
-    with open(out, "wb") as f:
-        f.write(result["report_xlsx"])
+    outputs = {"report_xlsx": report_name(result), **output_names(result)}
+    saved = []
+    for key, filename in outputs.items():
+        out = os.path.join(args.out_dir, filename)
+        if os.path.abspath(out) == os.path.abspath(path):
+            raise ValueError("output would overwrite the input file; choose another --out-dir")
+        with open(out, "wb") as f:
+            f.write(result[key])
+        saved.append(out)
 
     print(path + (f"  ({result['region']})" if result.get("region") else ""))
     print(f"  SKUs checked: {result['skus_checked']}  passed: {result['skus_passed']}  "
           f"with errors: {result['skus_with_errors']}  total errors: {result['total_errors']}")
+    print(f"  Complete: {result['complete']}  Incomplete: {result['incomplete']}")
     for note in result["notes"]:
         print(f"  Note: {note}")
     for e in result["errors"][:args.top]:
@@ -1752,7 +1900,8 @@ def validate_file(path, args):
             print(f"    {tab}row {e['Row']} {e['SKU']}: {e['Column']} - {e['Error']} [{e['Rule']}]")
         else:
             print(f"    row {e['Row']} {e['SKU']}: {e['Column']} - {e['Error']} (expected: {e['Expected Value']})")
-    print(f"  Saved {out}")
+    for out in saved:
+        print(f"  Saved {out}")
     return result["skus_checked"], result["skus_passed"], result["skus_with_errors"]
 
 
