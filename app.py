@@ -9,7 +9,8 @@ import zipfile
 
 import streamlit as st
 
-from split_masterfile import output_names, split_workbook
+from split_masterfile import (TARGET_RULES, output_names, report_name, split_target, split_workbook,
+                              validate_walmart)
 
 st.set_page_config(page_title="Masterfile Splitter", page_icon="📑", layout="wide")
 
@@ -22,12 +23,50 @@ MARKETPLACES = {
         "splitter": split_workbook,
         "note": "Mirakl templates (e.g. Tesco UK, Macy's). Mandatory = cells highlighted in red "
                 "for the SKU's category, read from the template's Columns sheet.",
+        "rules": "Each SKU is checked against the cells the template highlights in **red** "
+                 "(mandatory for that SKU's category). A SKU is **Complete** when every red cell has a value. "
+                 "Values are never judged or changed, and any non-blank entry counts as filled.",
+    },
+    "Target": {
+        "splitter": split_target,
+        "note": "Target item-type templates (sheet 'Bulk Product Data'). Mandatory = red header columns, "
+                "plus the always-mandatory columns and the conditional rules listed below.",
+        "rules": "A SKU is **Complete** when every mandatory column has a value:\n"
+                 "- every column whose header is **red**\n"
+                 "- always: " + ", ".join(TARGET_RULES["always"]) + "\n"
+                 + "".join(f"- **{needed}** when **{trigger}** is \"{value}\"\n"
+                           for trigger, value, needed in TARGET_RULES["conditional"])
+                 + "\nValues are never changed, and any non-blank entry counts as filled.",
+    },
+    "Walmart US": {
+        "splitter": validate_walmart,
+        "kind": "validate",
+        "note": "Walmart US masterfiles (tabs 'Product Content And Site Exp' and, if present, "
+                "'Trade Item Configurations'). Checks the file and reports every error; the file is not changed.",
+        "rules": "Every SKU row is checked and every problem is listed:\n"
+                 "- **Trade Item Configurations:** SKU, Country of Origin, Width, Height, Depth and Weight filled\n"
+                 "- **A. Always mandatory:** SKU, Spec Product Type, Condition, Required Storage Condition, "
+                 "Additional Image URL to URL 3, Manufacturer Name and Part Number, Size, Total Count, "
+                 "Site Start and End Date, Third Party Product Fulfillment Type, and every column under "
+                 "*Required for the item to be visible on Walmart website* (grey cells there don't apply). "
+                 "California Prop 65 Warning Text is mandatory when *Is Prop 65 Warning Required* = Yes\n"
+                 "- **B. Conditionally Required section (if the file has one):** white cell must be filled, "
+                 "grey may be blank, worked out from the template's own colour rule for each row\n"
+                 "- **C. State restrictions:** Commercial or Illegal for Sale needs States or ZIP Codes; "
+                 "None needs both blank\n"
+                 "- **D. Label image:** Ingredient List needs Label Image URL; any value other than No Label "
+                 "also needs Safety Data Sheet and Number of Unique Hazardous Components\n"
+                 "- **E. Batteries:** Yes needs Battery Size, and a lithium battery field when the battery type "
+                 "is lithium; No needs all battery fields blank\n\n"
+                 "Cells holding only spaces count as blank. Values are never changed or guessed.",
     },
 }
 # Marketplaces whose logic is still to be built: shown in the dropdown as "not built yet".
-for _name in ["Bol", "cDiscount", "Zalando", "Allegro", "OTTO", "eBay", "TikTok", "Noon",
-              "Walmart US", "Walmart CA", "Target", "Mercado Libre"]:
+_ORDER = ["Mirakl", "Bol", "cDiscount", "Zalando", "Allegro", "OTTO", "eBay", "TikTok", "Noon",
+          "Walmart US", "Walmart CA", "Target", "Mercado Libre"]
+for _name in _ORDER:
     MARKETPLACES.setdefault(_name, {"splitter": None, "note": f"{_name} masterfile template."})
+MARKETPLACES = {k: MARKETPLACES[k] for k in _ORDER}   # dropdown order
 
 
 @st.cache_data(show_spinner=False, max_entries=20)
@@ -44,47 +83,73 @@ if config["splitter"] is None:
     st.warning(f"The splitting logic for **{marketplace}** hasn't been built yet.")
     st.stop()
 
-st.write(
-    "Upload one or more masterfiles. Each SKU is checked against the cells the template "
-    "highlights in **red** (mandatory for that SKU's category). A SKU is **Complete** when "
-    "every red cell has a value. Values are never judged or changed, and any non-blank entry counts as filled."
-)
+st.markdown("Upload one or more masterfiles. " + config["rules"])
 
 files = st.file_uploader("Masterfiles (.xlsx)", type=["xlsx", "xlsm"], accept_multiple_files=True,
                          key=f"files-{marketplace}")
 
+VALIDATOR = config.get("kind") == "validate"
+
 if not files:
-    st.info("Waiting for files. Your template structure, formatting, dropdowns and macros are kept unchanged.")
+    st.info("Waiting for files. " + ("Your files are only read, never changed." if VALIDATOR else
+            "Your template structure, formatting, dropdowns and macros are kept unchanged."))
     st.stop()
 
 results = []
 for f in files:
-    with st.spinner(f"Splitting {f.name} ..."):
+    with st.spinner(f"{'Checking' if VALIDATOR else 'Splitting'} {f.name} ..."):
         try:
             results.append(run_split(marketplace, f.getvalue(), f.name))
         except Exception as e:  # show the problem, keep going with the other files
-            st.error(f"**{f.name}** could not be split: {e}")
+            st.error(f"**{f.name}** could not be {'checked' if VALIDATOR else 'split'}: {e}")
 
 if not results:
     st.stop()
+
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 # One zip with every output, for convenience.
 bundle = io.BytesIO()
 with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as z:
     for res in results:
-        for key, filename in output_names(res).items():
-            z.writestr(filename, res[key])
+        if VALIDATOR:
+            z.writestr(report_name(res), res["report_xlsx"])
+        else:
+            for key, filename in output_names(res).items():
+                z.writestr(filename, res[key])
 
-total = sum(r["total"] for r in results)
+plural = "s" if len(results) > 1 else ""
+total = sum(r["skus_checked"] if VALIDATOR else r["total"] for r in results)
 st.download_button(
-    f"Download all outputs ({len(results)} file{'s' if len(results) > 1 else ''}, {total} SKUs) as .zip",
+    f"Download all {'error reports' if VALIDATOR else 'outputs'} ({len(results)} file{plural}, {total} SKUs) as .zip",
     bundle.getvalue(),
-    file_name="masterfile_split_outputs.zip",
+    file_name="masterfile_error_reports.zip" if VALIDATOR else "masterfile_split_outputs.zip",
     mime="application/zip",
     type="primary",
 )
 
-XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+if VALIDATOR:
+    for res in results:
+        st.divider()
+        st.subheader(res["name"])
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("SKUs checked", f"{res['skus_checked']:,}")
+        c2.metric("SKUs passed", f"{res['skus_passed']:,}")
+        c3.metric("SKUs with errors", f"{res['skus_with_errors']:,}")
+        c4.metric("Total errors", f"{res['total_errors']:,}")
+        if res["file_level_errors"]:
+            st.warning(f"{res['file_level_errors']} listed column(s) or section(s) were not found in this file; "
+                       "they are at the top of the error table.")
+        for note in res["notes"]:
+            st.info(note)
+        st.download_button("Error report (.xlsx)", res["report_xlsx"], file_name=report_name(res),
+                           mime=XLSX_MIME, key=f"r-{res['name']}")
+        if res["errors"]:
+            table = [{**e, "Row": str(e["Row"]), "Current Value": str(e["Current Value"])} for e in res["errors"]]
+            st.dataframe(table, hide_index=True, use_container_width=True)
+        else:
+            st.success("No errors: every SKU meets all the Walmart rules.")
+    st.stop()
 
 for res in results:
     st.divider()
@@ -98,6 +163,8 @@ for res in results:
     c3.metric("Incomplete", f"{res['incomplete']:,}", pct(res["incomplete"]), delta_color="off")
     if res["blank_rows"]:
         st.caption(f"{res['blank_rows']} completely blank row(s) were skipped.")
+    for note in res.get("warnings", []):
+        st.warning(note)
 
     d1, d2, d3 = st.columns(3)
     d1.download_button("Complete SKUs (.xlsx)", res["complete_xlsx"], file_name=names["complete_xlsx"],

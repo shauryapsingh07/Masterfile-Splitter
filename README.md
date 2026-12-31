@@ -1,6 +1,6 @@
 # Masterfile Splitter
 
-Splits a marketplace masterfile (.xlsx) into **Complete** and **Incomplete** SKUs. It's been built for the Mirakl-style Tesco UK and Macy's templates. It runs as a Streamlit web app (`app.py`) or from the command line (`split_masterfile.py`). The splitting engine uses only the Python standard library.
+Splits a marketplace masterfile (.xlsx) into **Complete** and **Incomplete** SKUs (Mirakl, Target), or validates it and lists every error (Walmart US). It runs as a Streamlit web app (`app.py`) or from the command line (`split_masterfile.py`, which holds the splitters and the Walmart validator). The engine uses only the Python standard library.
 
 ## Marketplaces
 
@@ -8,10 +8,53 @@ The app opens with a **Marketplace** dropdown. Each marketplace has its own spli
 
 | Marketplace | Status |
 |---|---|
-| Mirakl (e.g. Tesco UK, Macy's) | Built, using the logic described below |
-| Bol, cDiscount, Zalando, Allegro, OTTO, eBay, TikTok, Noon, Walmart US, Walmart CA, Target, Mercado Libre | In the dropdown, logic not built yet |
+| Mirakl (e.g. Tesco UK, Macy's) | Built, see "How it decides (Mirakl)" |
+| Target | Built, see "How it decides (Target)" |
+| Walmart US | Built as a validator, see "Walmart US validator" |
+| Bol, cDiscount, Zalando, Allegro, OTTO, eBay, TikTok, Noon, Walmart CA, Mercado Libre | In the dropdown, logic not built yet |
 
 The marketplace list is at the top of `app.py`. To build one, write its splitter function and set it as that marketplace's `splitter` in `MARKETPLACES`. Until then the app shows "not built yet" for it.
+
+## Walmart US validator
+
+The validator checks a Walmart masterfile and reports every error. It never changes or splits the file.
+
+- **How it reads the file:** columns are found by header name (the header row is the one with "SKU" above the technical name "sku"), so their position doesn't matter. A "(+)" in a header is optional when matching.
+- **Which rows:** only rows that contain a SKU are checked, starting below the descriptions row.
+- **Blank cells:** a cell holding only spaces counts as blank.
+
+**Trade Item Configurations** (checked only if the tab exists): SKU, Country of Origin (+), Width (in), Height (in), Depth (in) and Weight (lbs) must be filled.
+
+**Product Content And Site Exp**
+
+| Rule | What's checked |
+|---|---|
+| A. Always mandatory | SKU, Spec Product Type, Condition, Required Storage Condition (+), Additional Image URL (+) to URL 3 (+), Manufacturer Name, Manufacturer Part Number, Size, Total Count, Site Start Date, Site End Date, Third Party Product Fulfillment Type (+), and every column under *Required for the item to be visible on Walmart website*. A grey cell in that section means the attribute doesn't apply to the product type, so it isn't flagged. California Prop 65 Warning Text is mandatory when *Is Prop 65 Warning Required* = Yes. |
+| B. Cell colour | Under *Conditionally Required for the item to be visible on Walmart website*: a white cell must be filled, a grey cell may be blank. Grey is worked out by evaluating the template's own conditional-formatting rule for each row, the same product-type lookup Excel does, plus any static grey fill. If the file has no such section, rule B is skipped with a note. |
+| C. State restrictions | If the reason is Commercial or Illegal for Sale, States or ZIP Codes must be filled. If it's None, States and ZIP Codes must both be blank. |
+| D. Label image | No Label: nothing is required. Ingredient List: Label Image URL is required. Any other value: Label Image URL, Safety Data Sheet (+) and Number of Unique Hazardous Components are all required. |
+| E. Batteries | If Batteries Included is Yes, Battery Size must be filled. When *Product is or Contains this Battery Type* says lithium, at least one Lithium Ion or Lithium Metal battery field must also be filled. If Batteries Included is No, Battery Size and every lithium field must be blank. |
+
+**Missing columns:** a listed column that isn't in the file is reported as "Column not found", and a missing section as "Section not found".
+
+**Output:**
+- **Summary:** SKUs checked, SKUs passed, SKUs with errors and total errors.
+- **Error table:** Tab, Row, SKU, Column, Current Value, Error and Rule.
+- **Download:** the same report as `<name> - Error Report.xlsx`.
+
+The rule lists are in the "Walmart validator" section of `split_masterfile.py`.
+
+## How it decides (Target)
+
+This works for any Target item-type file, whatever the item type or data. The rules are applied to each uploaded file's own headers.
+
+The tool expects labels in row 1, codes in row 2 and SKUs from row 3. It reads the sheet **Bulk Product Data**, or the first sheet if no sheet has that name. A column is mandatory if any of these apply:
+
+1. **Red header:** its row-1 header cell is filled red.
+2. **Always mandatory:** it's Additional Image 1–5 or Bullet Feature 1–5, even though those headers are gray.
+3. **Conditional:** it's **Prop 65 Warning** on a row where **Prop 65** is "Yes".
+
+A SKU is Complete when every mandatory cell has a value. These rules are in `TARGET_RULES` at the top of `split_masterfile.py`, so they can be changed without touching the rest of the code. If a listed column isn't in an uploaded file, the app shows a note instead of failing.
 
 ## How it decides (Mirakl)
 
@@ -53,12 +96,15 @@ streamlit run app.py
 ```bash
 python split_masterfile.py "Tesco UK All Catalog.xlsx"
 python split_masterfile.py "Tesco UK All Catalog.xlsx" "Macy's All Catalog.xlsx" -o split
+python split_masterfile.py --marketplace target "Item Type Template Dietary Supplements.xlsx"
 python split_masterfile.py -l files.txt
+python split_masterfile.py --marketplace walmart "Walmart-Full-Swanson-22 SKUs-Updated.xlsx" -o reports
 ```
 
 | Option | Description |
 |---|---|
 | `files` | One or more masterfile paths |
+| `-m`, `--marketplace` | `mirakl` (default), `target` or `walmart` (validator: writes `<name> - Error Report.xlsx`) |
 | `-l`, `--list-file` | Text file with one masterfile path per line (`#` lines ignored) |
 | `-o`, `--out-dir` | Output folder (default `split_output`) |
-| `--top` | How many top missing attributes to print (default 10) |
+| `--top` | How many top missing attributes, or errors for Walmart, to print (default 10) |

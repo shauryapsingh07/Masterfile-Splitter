@@ -1,21 +1,51 @@
 #!/usr/bin/env python3
 """Split a marketplace masterfile (.xlsx) into Complete and Incomplete SKUs.
 
-A SKU's mandatory attributes are the cells the template itself highlights in
-red. The template paints a cell red with a conditional-formatting rule that
-looks up the SKU's category in the "Columns" sheet; this tool reads that same
-rule, so it marks exactly the cells Excel shows in red, per SKU.
+Two kinds of template are supported (pick with --marketplace):
 
-A SKU is Complete when every red cell in its row has something in it.
-Cell values are never judged or changed: any non-blank entry counts as filled.
+  mirakl  Mandatory cells are the ones the template highlights in red through a
+          conditional-formatting rule that looks up each SKU's category in the
+          "Columns" sheet (Tesco UK, Macy's and other Mirakl templates).
+          This tool reads that same rule, so it marks exactly the cells Excel shows in red.
+
+  target  Mandatory columns are the ones whose header cell is filled red, plus a
+          fixed list of always-mandatory columns, plus conditional rules such as
+          "if Prop 65 = Yes then Prop 65 Warning is mandatory" (see TARGET_RULES).
+
+A SKU is Complete when every mandatory cell in its row has something in it.
+Cell values are never changed, and any non-blank entry counts as filled.
+
+The same file also holds the Walmart validator (--marketplace walmart). It does not split;
+it writes an error report and never changes the masterfile. Columns are found by header
+name, only rows with a SKU are checked, and cells holding only spaces count as blank.
+
+  Trade Item Configurations (checked only if the tab exists):
+      SKU, Country of Origin (+), Width (in), Height (in), Depth (in), Weight (lbs) must be filled.
+  Product Content And Site Exp:
+      A. Always mandatory: the ALWAYS list, plus every column under
+         "Required for the item to be visible on Walmart website" (a grey cell there means
+         the attribute does not apply to the product type, so it is not flagged).
+         California Prop 65 Warning Text is mandatory when "Is Prop 65 Warning Required" = Yes.
+      B. Under "Conditionally Required for the item to be visible on Walmart website":
+         white cell = must be filled, grey cell = may be blank. Grey is worked out by evaluating
+         the template's own conditional-formatting rule for that row (plus any static grey fill).
+         If the file has no such section, rule B is skipped with a note.
+      C. State Restrictions Reason = Commercial / Illegal for Sale -> States or ZIP Codes filled;
+         None -> States and ZIP Codes blank.
+      D. Label Image Contains = No Label -> nothing; Ingredient List -> Label Image URL;
+         any other value -> Label Image URL, Safety Data Sheet (+), Number of Unique Hazardous Components.
+      E. Batteries Included = Yes -> Battery Size filled, and when the battery type is lithium at least
+         one Lithium Ion / Lithium Metal battery field filled; No -> all of those blank.
 
 Used two ways:
     * command line:  python split_masterfile.py "Tesco UK All Catalog.xlsx" -o split
-    * Streamlit app: app.py calls split_workbook()
+    * Streamlit app: app.py calls split_workbook() / split_target() / validate_walmart()
 
 Examples:
     python split_masterfile.py "Tesco UK All Catalog.xlsx"
     python split_masterfile.py "Tesco UK All Catalog.xlsx" "Macy's All Catalog.xlsx" -o split
+    python split_masterfile.py --marketplace target "Item Type Template Dietary Supplements.xlsx"
+    python split_masterfile.py --marketplace walmart "Walmart-Full-Swanson-22 SKUs-Updated.xlsx" -o reports
     python split_masterfile.py -l files.txt
 """
 import argparse
@@ -34,10 +64,28 @@ NS = {
     "m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
     "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
 }
-DATA_SHEET = "Data"
 HEADER_ROWS = 2            # row 1 = attribute labels, row 2 = attribute codes
-CATEGORY_COL = 1           # column A holds the SKU's category
 MISSING_HEADER = "Missing Attributes"
+
+# Mirakl templates
+MIRAKL_SHEET = "Data"
+CATEGORY_COL = 1           # column A holds the SKU's category
+
+# Target templates. Labels are matched to the row-1 headers, ignoring case and extra spaces.
+TARGET_RULES = {
+    "sheet": "Bulk Product Data",
+    # Mandatory even when the header is not red.
+    "always": [
+        "Additional Image 1", "Additional Image 2", "Additional Image 3",
+        "Additional Image 4", "Additional Image 5",
+        "Bullet Feature 1", "Bullet Feature 2", "Bullet Feature 3",
+        "Bullet Feature 4", "Bullet Feature 5",
+    ],
+    # (column, value, then this column is mandatory for that row)
+    "conditional": [
+        ("Prop 65", "Yes", "Prop 65 Warning"),
+    ],
+}
 
 ROW_RE = re.compile(r"<row\b[^>]*?(?:/>|>.*?</row>)", re.S)
 CELL_RE = re.compile(r"<c\b([^>]*?)(?:/>|>(.*?)</c>)", re.S)
@@ -51,6 +99,9 @@ FORMULA_RE = re.compile(r"<formula>(.*?)</formula>", re.S)
 RULE_VALUE_RE = re.compile(r'=\s*"([^"]*)"\s*$')
 LOOKUP_SHEET_RE = re.compile(
     r"OFFSET\(\s*'?([^'!]+)'?!\$A\$1\s*,\s*0\s*,\s*(\d+)\s*,\s*1\s*,\s*(\d+)\s*\)")
+
+# Excel's legacy colour palette entries that are red.
+INDEXED_REDS = {"2": "FF0000", "10": "FF0000", "16": "800000"}
 
 
 # ---------------------------------------------------------------- helpers
@@ -78,8 +129,12 @@ def is_blank(value):
     return value is None or value.strip() == ""
 
 
+def norm(label):
+    return " ".join((label or "").split()).casefold()
+
+
 def sheet_paths(z):
-    """Map sheet name -> zip path of its XML part."""
+    """Map sheet name -> zip path of its XML part, in workbook order."""
     wb = ET.fromstring(z.read("xl/workbook.xml"))
     rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
     targets = {rel.get("Id"): rel.get("Target") for rel in rels}
@@ -123,15 +178,24 @@ def row_number(row_xml, previous):
     return int(r) if r else previous + 1
 
 
-def parse_cells(row_xml, sst):
-    """Return {column number: text} for one <row>."""
-    cells, col = {}, 0
+def _cells(row_xml):
+    """Yield (column number, attribute dict, inner xml) for each cell of a <row>."""
+    col = 0
     for m in CELL_RE.finditer(row_xml):
         a = attrs(m.group(1))
         ref = REF_RE.match(a.get("r", ""))
         col = col_to_num(ref.group(1)) if ref else col + 1
-        cells[col] = cell_text(a, m.group(2), sst)
-    return cells
+        yield col, a, m.group(2)
+
+
+def parse_cells(row_xml, sst):
+    """Return {column number: text} for one <row>."""
+    return {col: cell_text(a, inner, sst) for col, a, inner in _cells(row_xml)}
+
+
+def parse_styles(row_xml):
+    """Return {column number: style index} for one <row>."""
+    return {col: int(a["s"]) for col, a, _ in _cells(row_xml) if a.get("s", "").isdigit()}
 
 
 def split_sheet_xml(xml):
@@ -155,7 +219,23 @@ def read_rows(xml, sst):
     return out
 
 
-# ---------------------------------------------------------- red rule
+# ---------------------------------------------------------- colours
+
+def _color_rgb(el):
+    """RRGGBB of a <fgColor>/<bgColor> element, or None (theme colours are not resolved)."""
+    if el is None:
+        return None
+    if el.get("rgb"):
+        return el.get("rgb")[-6:]
+    return INDEXED_REDS.get(el.get("indexed"))
+
+
+def is_red(rgb):
+    if not rgb:
+        return False
+    r, g, b = int(rgb[0:2], 16), int(rgb[2:4], 16), int(rgb[4:6], 16)
+    return r >= 0x80 and r - max(g, b) >= 0x30
+
 
 def dxf_colors(z):
     """Fill colour (RRGGBB or None) of each differential style used by conditional formatting."""
@@ -165,23 +245,31 @@ def dxf_colors(z):
     for dxf in (dxfs if dxfs is not None else []):
         rgb = None
         for tag in ("bgColor", "fgColor"):
-            el = dxf.find(".//m:fill/m:patternFill/m:%s" % tag, NS)
-            if el is not None and el.get("rgb"):
-                rgb = el.get("rgb")[-6:]
-                break
-            if el is not None and el.get("indexed") in ("2", "10"):   # legacy palette red
-                rgb = "FF0000"
+            rgb = _color_rgb(dxf.find(".//m:fill/m:patternFill/m:%s" % tag, NS))
+            if rgb:
                 break
         colors.append(rgb)
     return colors
 
 
-def is_red(rgb):
-    if not rgb:
-        return False
-    r, g, b = int(rgb[0:2], 16), int(rgb[2:4], 16), int(rgb[4:6], 16)
-    return r >= 0xC0 and r - max(g, b) >= 0x30
+def cell_fill_colors(z):
+    """Fill colour (RRGGBB or None) of each cell style (cellXfs index)."""
+    root = ET.fromstring(z.read("xl/styles.xml"))
+    fills = []
+    for fill in root.findall("m:fills/m:fill", NS):
+        pf = fill.find("m:patternFill", NS)
+        rgb = None
+        if pf is not None and pf.get("patternType", "none") != "none":
+            rgb = _color_rgb(pf.find("m:fgColor", NS)) or _color_rgb(pf.find("m:bgColor", NS))
+        fills.append(rgb)
+    colors = []
+    for xf in root.findall("m:cellXfs/m:xf", NS):
+        fid = int(xf.get("fillId", "0"))
+        colors.append(fills[fid] if fid < len(fills) else None)
+    return colors
 
+
+# ---------------------------------------------------------- Mirakl rule
 
 def find_red_rule(sheet_xml, colors):
     """Read the red conditional-formatting rule: which lookup value paints a cell red,
@@ -202,7 +290,7 @@ def find_red_rule(sheet_xml, colors):
             first = 1 + int(where.group(2))
             lookup = (where.group(1), first, first + int(where.group(3)) - 1)
     if not red_values:
-        raise ValueError("no red highlight rule found in the Data sheet")
+        raise ValueError("no red highlight rule found in the Data sheet; is this a Mirakl template?")
     return red_values, lookup
 
 
@@ -232,6 +320,72 @@ def red_columns_by_category(z, paths, sst, codes, red_values, lookup):
     return red
 
 
+def mirakl_checker(ctx):
+    """Build the per-row check for a Mirakl template."""
+    red_values, lookup = find_red_rule(ctx["data_xml"], dxf_colors(ctx["zip"]))
+    red = red_columns_by_category(ctx["zip"], ctx["paths"], ctx["sst"], ctx["codes"], red_values, lookup)
+    labels = ctx["labels"]
+    cat_label = labels.get(CATEGORY_COL) or "Category Code"
+
+    def check(cells):
+        """Return [(column, name to show)] for the row's missing mandatory cells."""
+        category = (cells.get(CATEGORY_COL) or "").casefold()
+        if is_blank(category):
+            return [(CATEGORY_COL, cat_label)]
+        if category not in red:
+            return [(CATEGORY_COL, cat_label + " (category not found in the Columns sheet)")]
+        return [(c, labels.get(c) or num_to_col(c)) for c in red[category] if is_blank(cells.get(c))]
+
+    return check, []
+
+
+# ---------------------------------------------------------- Target rule
+
+def target_checker(ctx, rules=TARGET_RULES):
+    """Build the per-row check for a Target template: red headers + always list + conditionals."""
+    labels = ctx["labels"]
+    by_label = {}
+    for col in sorted(labels):
+        by_label.setdefault(norm(labels[col]), col)
+    warnings = []
+
+    fills = cell_fill_colors(ctx["zip"])
+    styles = parse_styles(ctx["header_xml"][1]) if 1 in ctx["header_xml"] else {}
+    required = {c for c, s in styles.items() if s < len(fills) and is_red(fills[s])}
+    if not required:
+        raise ValueError("no red header cells found in row 1; is this a Target template?")
+
+    for label in rules["always"]:
+        col = by_label.get(norm(label))
+        if col is None:
+            warnings.append(f"Always-mandatory column '{label}' is not in this file, so it was not checked.")
+        else:
+            required.add(col)
+
+    conditional = []
+    for trigger, value, needed in rules["conditional"]:
+        t_col, n_col = by_label.get(norm(trigger)), by_label.get(norm(needed))
+        if t_col is None or n_col is None:
+            missing = trigger if t_col is None else needed
+            warnings.append(f"Rule 'if {trigger} = {value} then {needed} is mandatory' was not applied: "
+                            f"column '{missing}' is not in this file.")
+        else:
+            conditional.append((t_col, value.strip().casefold(), n_col))
+
+    required = sorted(required)
+
+    def check(cells):
+        cols = [c for c in required if is_blank(cells.get(c))]
+        for t_col, value, n_col in conditional:
+            if (cells.get(t_col) or "").strip().casefold() == value and is_blank(cells.get(n_col)) \
+                    and n_col not in cols:
+                cols.append(n_col)
+        cols.sort()
+        return [(c, labels.get(c) or num_to_col(c)) for c in cols]
+
+    return check, warnings
+
+
 # ------------------------------------------------------------ writing
 
 def renumber(row_xml, new_r, drop_spans=False):
@@ -255,13 +409,13 @@ def append_cell(row_xml, cell):
 
 
 def text_cell(ref, text, style=None):
-    s = f' s="{style}"' if style else ""
+    s = f' s="{style}"' if style is not None else ""
     esc = html.escape(text, quote=False)
     return f'<c r="{ref}" t="inlineStr"{s}><is><t xml:space="preserve">{esc}</t></is></c>'
 
 
 def build_sheet(prefix, header_rows, data_rows, suffix, last_col, missing=None):
-    """Reassemble the Data sheet with the given SKU rows renumbered from row 3.
+    """Reassemble the data sheet with the given SKU rows renumbered from row 3.
     missing: list of 'Missing Attributes' texts (one per data row) for the Incomplete file."""
     extra_col = last_col + 1 if missing is not None else None
     parts = []
@@ -317,10 +471,13 @@ def summary_csv(result):
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
     w.writerow(["Masterfile", result["name"]])
+    w.writerow(["Marketplace rules", result["rules"]])
     w.writerow(["Total SKUs", total])
     w.writerow(["Complete SKUs", result["complete"], pct(result["complete"])])
     w.writerow(["Incomplete SKUs", result["incomplete"], pct(result["incomplete"])])
     w.writerow(["Blank rows skipped", result["blank_rows"]])
+    for note in result["warnings"]:
+        w.writerow(["Note", note])
     w.writerow([])
     w.writerow(["Rank", "Missing attribute", "Column", "Attribute code", "SKUs missing it", "% of all SKUs"])
     for rank, m in enumerate(result["missing_counts"], 1):
@@ -330,39 +487,42 @@ def summary_csv(result):
 
 # ------------------------------------------------------------ main logic
 
-def split_workbook(source, name):
-    """Split one masterfile.
-
-    source: a path or a binary file-like object holding the .xlsx.
-    name:   the original file name (used for output names).
-    Returns a dict with the counts, the ranked missing attributes and the
-    output files as bytes: complete_xlsx, incomplete_xlsx, summary_csv.
-    """
+def _split(source, name, sheet_name, make_checker, rules_name, fallback_first_sheet=False):
+    """Shared splitting flow. make_checker(ctx) returns (check(cells) -> [(col, name)], warnings)."""
     with zipfile.ZipFile(source) as z:
         paths = sheet_paths(z)
-        if DATA_SHEET not in paths:
-            raise ValueError(f"no '{DATA_SHEET}' sheet (sheets: {', '.join(paths)})")
+        sheet_note = None
+        if sheet_name not in paths:
+            if not (fallback_first_sheet and paths):
+                raise ValueError(f"no '{sheet_name}' sheet (sheets: {', '.join(paths)}); "
+                                 f"is this the right marketplace?")
+            first = next(iter(paths))
+            sheet_note = f"No '{sheet_name}' sheet found, so the first sheet '{first}' was split."
+            sheet_name = first
         sst = shared_strings(z)
-        data_name = paths[DATA_SHEET]
+        data_name = paths[sheet_name]
         data_xml = z.read(data_name).decode("utf-8")
-        red_values, lookup = find_red_rule(data_xml, dxf_colors(z))
 
         prefix, row_xmls, suffix = split_sheet_xml(data_xml)
         rows, prev = [], 0
         for row_xml in row_xmls:
             prev = row_number(row_xml, prev)
             rows.append((prev, row_xml))
-        header = {r: parse_cells(x, sst) for r, x in rows if r <= HEADER_ROWS}
+        header_rows = [(r, x) for r, x in rows if r <= HEADER_ROWS]
+        header = {r: parse_cells(x, sst) for r, x in header_rows}
         labels_row, codes = header.get(1, {}), header.get(HEADER_ROWS, {})
         labels = {c: labels_row.get(c) or codes.get(c, "") for c in set(labels_row) | set(codes)}
-        if not codes:
-            raise ValueError(f"row {HEADER_ROWS} of the Data sheet has no attribute codes")
-        red = red_columns_by_category(z, paths, sst, codes, red_values, lookup)
+        if not labels:
+            raise ValueError(f"the '{sheet_name}' sheet has no header row")
 
-        header_rows = [(r, x) for r, x in rows if r <= HEADER_ROWS]
+        ctx = {"zip": z, "paths": paths, "sst": sst, "data_xml": data_xml, "labels": labels,
+               "codes": codes, "header_xml": dict(header_rows)}
+        check, warnings = make_checker(ctx)
+        if sheet_note:
+            warnings = [sheet_note] + list(warnings)
+
         complete, incomplete, missing_texts = [], [], []
         counts, blank_rows, last_col = Counter(), 0, max(list(labels) + [1])
-        cat_label = labels.get(CATEGORY_COL) or "Category Code"
         for r, row_xml in rows:
             if r <= HEADER_ROWS:
                 continue
@@ -371,20 +531,11 @@ def split_workbook(source, name):
                 blank_rows += 1
                 continue
             last_col = max([last_col] + list(cells))
-            category = (cells.get(CATEGORY_COL) or "").casefold()
-            if is_blank(category):
-                missing, note = [CATEGORY_COL], ""
-            elif category not in red:
-                missing, note = [CATEGORY_COL], " (category not found in the Columns sheet)"
-            else:
-                missing, note = [c for c in red[category] if is_blank(cells.get(c))], ""
+            missing = check(cells)
             if missing:
-                counts.update(missing)
-                names = [labels.get(c) or num_to_col(c) for c in missing]
-                if note:
-                    names[0] = cat_label + note
+                counts.update(c for c, _ in missing)
                 incomplete.append(row_xml)
-                missing_texts.append(", ".join(names))
+                missing_texts.append(", ".join(n for _, n in missing))
             else:
                 complete.append(row_xml)
 
@@ -397,10 +548,12 @@ def split_workbook(source, name):
         "name": os.path.basename(name),
         "stem": stem,
         "ext": ext or ".xlsx",
+        "rules": rules_name,
         "total": len(complete) + len(incomplete),
         "complete": len(complete),
         "incomplete": len(incomplete),
         "blank_rows": blank_rows,
+        "warnings": warnings,
         "missing_counts": [{"attribute": labels.get(c, ""), "column": num_to_col(c),
                             "code": codes.get(c, ""), "skus": n} for c, n in counts.most_common()],
         "complete_xlsx": complete_xlsx,
@@ -410,6 +563,21 @@ def split_workbook(source, name):
     return result
 
 
+def split_workbook(source, name):
+    """Split a Mirakl masterfile. source: path or binary file-like; name: original file name.
+    Returns counts, ranked missing attributes, warnings, and the output files as bytes:
+    complete_xlsx, incomplete_xlsx, summary_csv."""
+    return _split(source, name, MIRAKL_SHEET, mirakl_checker, "Mirakl")
+
+
+def split_target(source, name):
+    """Split a Target item-type template (same return value as split_workbook)."""
+    return _split(source, name, TARGET_RULES["sheet"], target_checker, "Target", fallback_first_sheet=True)
+
+
+SPLITTERS = {"mirakl": split_workbook, "target": split_target}
+
+
 def output_names(result):
     stem, ext = result["stem"], result["ext"]
     return {"complete_xlsx": f"{stem} - Complete{ext}",
@@ -417,10 +585,581 @@ def output_names(result):
             "summary_csv": f"{stem} - Summary.csv"}
 
 
+# ================================================================ Walmart validator
+# Reports errors only; the masterfile is never changed. Rules are listed in the module docstring.
+
+MAIN_NS = NS["m"]
+
+PRODUCT_TAB = "Product Content And Site Exp"
+TRADE_TAB = "Trade Item Configurations"
+
+TRADE_REQUIRED = ["SKU", "Country of Origin (+)", "Width (in)", "Height (in)", "Depth (in)", "Weight (lbs)"]
+
+ALWAYS = [
+    "SKU", "Spec Product Type", "Condition", "Required Storage Condition (+)",
+    "Additional Image URL (+)", "Additional Image URL 1 (+)", "Additional Image URL 2 (+)",
+    "Additional Image URL 3 (+)", "Manufacturer Name", "Manufacturer Part Number", "Size",
+    "Total Count", "Site Start Date", "Site End Date", "Third Party Product Fulfillment Type (+)",
+]
+CONDITION_FALLBACK = "Condition Details"     # the section name, used if no "Condition" column exists
+VISIBLE_SECTION = "Required for the item to be visible on Walmart website"
+CONDITIONAL_SECTION = "Conditionally Required for the item to be visible on Walmart website"
+
+PROP65_FLAG = "Is Prop 65 Warning Required"
+PROP65_TEXT = "California Prop 65 Warning Text"
+
+STATE_REASON, STATES, ZIPS = "State Restrictions Reason", "States", "ZIP Codes"
+STATE_NEEDS_LOCATION = {"commercial", "illegal for sale"}
+
+LABEL_CONTAINS, LABEL_URL = "Label Image Contains", "Label Image URL"
+SDS, HAZARD_COUNT = "Safety Data Sheet (+)", "Number of Unique Hazardous Components"
+
+BATT_INCLUDED, BATT_SIZE = "Batteries Included", "Battery Size"
+BATT_TYPE = "Product is or Contains this Battery Type"
+ION_GROUP, METAL_GROUP = "lithiumIonBatteries", "lithiumMetalBatteries"
+
+CF_BLOCK_RE = re.compile(r"<conditionalFormatting\b([^>]*)>(.*?)</conditionalFormatting>", re.S)
+MERGE_RE = re.compile(r'<mergeCell\b[^>]*\bref="([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?"')
+RANGE_RE = re.compile(r"^\$?([A-Z]+)\$?(\d+)(?::\$?([A-Z]+)\$?(\d+))?$")
+# IF($E7<>"",ISNA(MATCH(CONCATENATE(SUBSTITUTE($E7," ","_"),"_",$AP$5),
+#    INDIRECT(CONCATENATE(VLOOKUP($E7,INDIRECT("T_Meta_1"),2,FALSE),"[#Headers]")),0)))
+LOOKUP_RE = re.compile(
+    r'SUBSTITUTE\(\s*\$?([A-Z]+)\$?(\d+)\s*,\s*" "\s*,\s*"_"\s*\)\s*,\s*"_"\s*,\s*'
+    r'(?:\$?([A-Z]+)\$?(\d+)|"([^"]*)")\s*\)\s*,\s*INDIRECT\(\s*CONCATENATE\(\s*VLOOKUP\(\s*'
+    r'\$?[A-Z]+\$?\d+\s*,\s*INDIRECT\(\s*"([^"]+)"\s*\)\s*,\s*(\d+)')
+BAD_XML_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+# ---------------------------------------------------------------- Walmart helpers
+
+def label_keys(label):
+    """Lookup keys for a header: as written, and without '(+)'."""
+    full = norm(label)
+    bare = norm((label or "").replace("(+)", ""))
+    return [full] if full == bare else [full, bare]
+
+
+def is_grey(rgb):
+    if not rgb:
+        return False
+    r, g, b = int(rgb[0:2], 16), int(rgb[2:4], 16), int(rgb[4:6], 16)
+    return max(r, g, b) - min(r, g, b) <= 0x10 and min(r, g, b) >= 0x80 and max(r, g, b) <= 0xF8
+
+
+def find_header(cells):
+    """The column-name row is the one with 'SKU' directly above the technical name 'sku'."""
+    for r in sorted(cells)[:30]:
+        for c, v in cells[r].items():
+            if norm(v) == "sku" and cells.get(r + 1, {}).get(c, "").strip() == "sku":
+                return r, c
+    raise ValueError("could not find the header row (a 'SKU' column with 'sku' underneath)")
+
+
+class WalmartTab:
+    """One worksheet of the masterfile, with its headers, sections and SKU rows."""
+
+    def __init__(self, z, paths, sst, name):
+        self.name = name
+        self.path = paths[name]
+        self.xml = z.read(self.path).decode("utf-8")
+        rows = read_rows(self.xml, sst)
+        self.cells = {r: c for r, _, c in rows}
+        self.styles = {r: parse_styles(x) for r, x, _ in rows}
+        self.header_row, self.sku_col = find_header(self.cells)
+        self.labels = self.cells[self.header_row]
+        self.by_label = {}
+        for c in sorted(self.labels):
+            for key in label_keys(self.labels[c]):
+                self.by_label.setdefault(key, c)
+        merges = [(col_to_num(a), int(b), col_to_num(c or a), int(d or b)) for a, b, c, d in MERGE_RE.findall(self.xml)]
+        self.section = self._spans(self.header_row - 2, merges)     # e.g. "Required for Walmart ..."
+        self.group = self._spans(self.header_row - 1, merges)       # e.g. "Lithium Ion Batteries (...)"
+        first_data = self.header_row + 3                            # skip technical names + descriptions
+        self.sku_rows = [r for r in sorted(self.cells)
+                         if r >= first_data and not is_blank(self.cells[r].get(self.sku_col))]
+
+    def _spans(self, row, merges):
+        out = {}
+        for c1, r1, c2, r2 in merges:
+            if r1 <= row <= r2:
+                text = self.cells.get(r1, {}).get(c1, "")
+                if text.strip():
+                    for c in range(c1, c2 + 1):
+                        out[c] = text
+        for c, text in self.cells.get(row, {}).items():
+            if text.strip() and c not in out:
+                out[c] = text
+        return out
+
+    def col(self, label):
+        for key in label_keys(label):
+            if key in self.by_label:
+                return self.by_label[key]
+        return None
+
+    def section_cols(self, name, startswith=False):
+        want = norm(name)
+        return sorted(c for c, t in self.section.items()
+                      if (norm(t).startswith(want) if startswith else norm(t) == want))
+
+    def group_cols(self, technical):
+        want = "(" + technical.casefold() + ")"
+        return sorted(c for c, t in self.group.items() if want in t.casefold().replace(" ", ""))
+
+    def value(self, r, c):
+        return self.cells.get(r, {}).get(c, "") or ""
+
+    def sku(self, r):
+        return self.value(r, self.sku_col).strip()
+
+    def column_name(self, c):
+        return f"{self.labels.get(c, '').strip()} ({num_to_col(c)})"
+
+
+# ---------------------------------------------------------------- grey cells
+
+class GreyCells:
+    """Decides whether a cell shows grey: a static grey fill, or a grey conditional-formatting
+    rule that evaluates TRUE for that row (the template's product-type lookup, evaluated here)."""
+
+    def __init__(self, z, paths, sst, tab, notes):
+        self.z, self.paths, self.sst, self.tab = z, paths, sst, tab
+        self.fills = cell_fill_colors(z)
+        self.tables = self._load_tables()
+        self._sheet_cache, self._header_cache = {}, {}
+        dxf = dxf_colors(z)
+        self.rules = {}                      # col -> [(r1, r2, base_row, pt_col, pt_row, key, meta, idx)]
+        unreadable = set()
+        for block_attrs, body in CF_BLOCK_RE.findall(tab.xml):
+            ranges = [m for m in (RANGE_RE.match(x) for x in attrs(block_attrs).get("sqref", "").split()) if m]
+            if not ranges:
+                continue
+            base_row = int(ranges[0].group(2))
+            for rule_attrs, rule_body in CFRULE_RE.findall(body):
+                d = attrs(rule_attrs).get("dxfId")
+                if d is None or int(d) >= len(dxf) or not is_grey(dxf[int(d)]):
+                    continue
+                formula = html.unescape("".join(FORMULA_RE.findall(rule_body)))
+                m = LOOKUP_RE.search(formula)
+                for rg in ranges:
+                    c1, r1 = col_to_num(rg.group(1)), int(rg.group(2))
+                    c2, r2 = col_to_num(rg.group(3) or rg.group(1)), int(rg.group(4) or rg.group(2))
+                    for c in range(c1, c2 + 1):
+                        if not m:
+                            unreadable.add(c)
+                            continue
+                        key = m.group(5) if m.group(3) is None else \
+                            tab.value(int(m.group(4)), col_to_num(m.group(3)))
+                        self.rules.setdefault(c, []).append(
+                            (r1, r2, base_row, col_to_num(m.group(1)), int(m.group(2)), key, m.group(6), int(m.group(7))))
+        if unreadable:
+            notes.append("A grey colour rule could not be read for columns "
+                         + ", ".join(num_to_col(c) for c in sorted(unreadable))
+                         + "; those cells were treated as white (must be filled).")
+
+    def _load_tables(self):
+        sheet_of = {}
+        for p in self.paths.values():
+            rel = posixpath.join(posixpath.dirname(p), "_rels", posixpath.basename(p) + ".rels")
+            if rel not in self.z.namelist():
+                continue
+            for rr in ET.fromstring(self.z.read(rel)):
+                if rr.get("TargetMode") == "External" or not rr.get("Type", "").endswith("/table"):
+                    continue
+                sheet_of[posixpath.normpath(posixpath.join(posixpath.dirname(p), rr.get("Target", "")))] = p
+        tables = {}
+        for n in self.z.namelist():
+            if n.startswith("xl/tables/") and n.endswith(".xml"):
+                root = ET.fromstring(self.z.read(n))
+                info = {"ref": root.get("ref", ""), "hdr": int(root.get("headerRowCount", "1")),
+                        "cols": [tc.get("name", "") for tc in root.iter("{%s}tableColumn" % MAIN_NS)],
+                        "sheet": sheet_of.get(n)}
+                for nm in (root.get("name"), root.get("displayName")):
+                    if nm:
+                        tables.setdefault(nm.casefold(), info)
+        return tables
+
+    def _sheet_cells(self, path):
+        if path not in self._sheet_cache:
+            rows = read_rows(self.z.read(path).decode("utf-8"), self.sst)
+            self._sheet_cache[path] = {r: c for r, _, c in rows}
+        return self._sheet_cache[path]
+
+    def _vlookup(self, table_name, value, idx):
+        t = self.tables.get(table_name.casefold())
+        if not t or not t["sheet"]:
+            return None
+        m = RANGE_RE.match(t["ref"])
+        if not m:
+            return None
+        c1, r1 = col_to_num(m.group(1)), int(m.group(2))
+        r2 = int(m.group(4) or m.group(2))
+        cells = self._sheet_cells(t["sheet"])
+        for r in range(r1 + t["hdr"], r2 + 1):
+            if cells.get(r, {}).get(c1, "").casefold() == value.casefold():
+                return cells[r].get(c1 + idx - 1, "")
+        return None
+
+    def _headers(self, table_name):
+        key = table_name.casefold()
+        if key not in self._header_cache:
+            t = self.tables.get(key)
+            self._header_cache[key] = None if t is None else {c.casefold() for c in t["cols"]}
+        return self._header_cache[key]
+
+    def grey(self, r, c):
+        style = self.tab.styles.get(r, {}).get(c)
+        if style is not None and style < len(self.fills) and is_grey(self.fills[style]):
+            return True
+        for r1, r2, base_row, pt_col, pt_row, key, meta, idx in self.rules.get(c, []):
+            if not r1 <= r <= r2:
+                continue
+            product_type = self.tab.value(pt_row + (r - base_row), pt_col)
+            if product_type == "":                              # IF($E7<>"", ...) is FALSE
+                continue
+            target = self._vlookup(meta, product_type, idx)
+            headers = self._headers(target) if target else None
+            if headers is None:                                 # lookup error: Excel applies no colour
+                continue
+            if (product_type.replace(" ", "_") + "_" + key).casefold() not in headers:
+                return True
+        return False
+
+
+# ---------------------------------------------------------------- checking
+
+class WalmartReport:
+    def __init__(self):
+        self.errors, self.notes, self.skus = [], [], {}
+
+    def register(self, tab, r):
+        self.skus.setdefault(tab.sku(r), 0)
+
+    def add(self, tab, r, column, value, error, rule):
+        sku = tab.sku(r) if r else ""
+        if r:
+            self.skus[sku] = self.skus.get(sku, 0) + 1
+        self.errors.append({"Tab": tab.name, "Row": r if r else "", "SKU": sku, "Column": column,
+                            "Current Value": value if value is not None else "", "Error": error, "Rule": rule})
+
+    def missing_column(self, tab, label, rule, what="Column not found"):
+        self.add(tab, None, label, "", what, rule)
+
+
+def find_cols(tab, report, labels, rule):
+    found = []
+    for label in labels:
+        c = tab.col(label)
+        if c is None:
+            report.missing_column(tab, label, rule)
+        else:
+            found.append(c)
+    return found
+
+
+def check_trade(tab, report):
+    rule = "Trade Item Configurations: always mandatory"
+    cols = find_cols(tab, report, TRADE_REQUIRED, rule)
+    for r in tab.sku_rows:
+        report.register(tab, r)
+        for c in cols:
+            if is_blank(tab.value(r, c)):
+                report.add(tab, r, tab.column_name(c), tab.value(r, c), "Must be filled in", rule)
+
+
+def check_product(tab, grey, report):
+    rule_a = "A. Always mandatory"
+    always = []
+    for label in ALWAYS:
+        c = tab.col(label)
+        if c is None and label == "Condition":
+            c = tab.col(CONDITION_FALLBACK)
+        if c is None:
+            report.missing_column(tab, label, rule_a)
+        else:
+            always.append(c)
+
+    rule_vis = f"A. Under '{VISIBLE_SECTION}' (grey = does not apply)"
+    visible = tab.section_cols(VISIBLE_SECTION)
+    if not visible:
+        report.missing_column(tab, VISIBLE_SECTION, rule_a, "Section not found")
+
+    p65_flag, p65_text = tab.col(PROP65_FLAG), tab.col(PROP65_TEXT)
+    if p65_text is None:
+        report.missing_column(tab, PROP65_TEXT, "A. Prop 65")
+    elif p65_flag is None:
+        report.notes.append(f"No '{PROP65_FLAG}' column, so {PROP65_TEXT} was treated as always mandatory.")
+
+    rule_b = "B. Conditionally required: white cell must be filled"
+    conditional = tab.section_cols(CONDITIONAL_SECTION, startswith=True)
+    if not conditional:
+        report.notes.append(f"This file has no '{CONDITIONAL_SECTION}' section, so rule B (white/grey cells) "
+                            f"was not applied.")
+
+    st_reason, st_states, st_zips = tab.col(STATE_REASON), tab.col(STATES), tab.col(ZIPS)
+    for label, c in ((STATE_REASON, st_reason), (STATES, st_states), (ZIPS, st_zips)):
+        if c is None:
+            report.missing_column(tab, label, "C. State restrictions")
+    lb_contains, lb_url, lb_sds, lb_haz = (tab.col(x) for x in (LABEL_CONTAINS, LABEL_URL, SDS, HAZARD_COUNT))
+    for label, c in ((LABEL_CONTAINS, lb_contains), (LABEL_URL, lb_url), (SDS, lb_sds), (HAZARD_COUNT, lb_haz)):
+        if c is None:
+            report.missing_column(tab, label, "D. Label image and safety data")
+    bt_inc, bt_size, bt_type = tab.col(BATT_INCLUDED), tab.col(BATT_SIZE), tab.col(BATT_TYPE)
+    ion, metal = tab.group_cols(ION_GROUP), tab.group_cols(METAL_GROUP)
+    for label, ok in ((BATT_INCLUDED, bt_inc), (BATT_SIZE, bt_size),
+                      (f"Lithium Ion Batteries ({ION_GROUP})", ion), (f"Lithium Metal Batteries ({METAL_GROUP})", metal)):
+        if not ok:
+            report.missing_column(tab, label, "E. Batteries")
+    if bt_type is None:
+        report.notes.append(f"No '{BATT_TYPE}' column, so lithium battery fields were required for every "
+                            f"SKU with Batteries Included = Yes.")
+
+    for r in tab.sku_rows:
+        report.register(tab, r)
+        flagged = set()
+
+        def need(c, rule):
+            if c is not None and c not in flagged and is_blank(tab.value(r, c)):
+                flagged.add(c)
+                report.add(tab, r, tab.column_name(c), tab.value(r, c), "Must be filled in", rule)
+
+        def must_be_blank(c, rule):
+            if c is not None and not is_blank(tab.value(r, c)):
+                report.add(tab, r, tab.column_name(c), tab.value(r, c), "Must be blank", rule)
+
+        def lower(c):
+            return tab.value(r, c).strip().casefold() if c is not None else ""
+
+        # A
+        for c in always:
+            need(c, rule_a)
+        for c in visible:
+            if not grey.grey(r, c):
+                need(c, rule_vis)
+        if p65_text is not None:
+            if p65_flag is None or lower(p65_flag) == "yes":
+                need(p65_text, f"A. Prop 65: {PROP65_FLAG} = Yes" if p65_flag else rule_a)
+
+        # B
+        for c in conditional:
+            if not grey.grey(r, c):
+                need(c, rule_b)
+
+        # C
+        reason = lower(st_reason)
+        reason_text = tab.value(r, st_reason).strip() if st_reason else ""
+        if reason in STATE_NEEDS_LOCATION:
+            present = [c for c in (st_states, st_zips) if c is not None]
+            if present and all(is_blank(tab.value(r, c)) for c in present):
+                report.add(tab, r, " / ".join(tab.column_name(c) for c in present), "",
+                           "States or ZIP Codes must be filled in",
+                           f"C. State Restrictions Reason = {reason_text}")
+        elif reason == "none":
+            for c in (st_states, st_zips):
+                must_be_blank(c, f"C. State Restrictions Reason = {reason_text}")
+
+        # D
+        label = lower(lb_contains)
+        if label and label != "no label":
+            rule_d = f"D. Label Image Contains = {tab.value(r, lb_contains).strip()}"
+            need(lb_url, rule_d)
+            if label != "ingredient list":
+                need(lb_sds, rule_d)
+                need(lb_haz, rule_d)
+
+        # E
+        batteries = lower(bt_inc)
+        rule_e = f"E. Batteries Included = {tab.value(r, bt_inc).strip()}" if bt_inc else "E. Batteries"
+        if batteries == "yes":
+            need(bt_size, rule_e)
+            lithium = bt_type is None or "lithium" in lower(bt_type)
+            group = ion + metal
+            if lithium and group and all(is_blank(tab.value(r, c)) for c in group):
+                report.add(tab, r, "Lithium Ion Batteries / Lithium Metal Batteries", "",
+                           "At least one Lithium Ion or Lithium Metal battery field must be filled in",
+                           rule_e + (f"; {BATT_TYPE} = {tab.value(r, bt_type).strip()}" if bt_type else ""))
+        elif batteries == "no":
+            must_be_blank(bt_size, rule_e)
+            for c in ion + metal:
+                must_be_blank(c, rule_e)
+
+
+# ---------------------------------------------------------------- report file
+
+def _xml_text(value):
+    return html.escape(BAD_XML_CHARS.sub("", str(value)), quote=False)
+
+
+def _sheet_xml(rows, widths, autofilter=False):
+    out = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+           f'<worksheet xmlns="{MAIN_NS}">',
+           '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" '
+           'state="frozen"/></sheetView></sheetViews>',
+           "<cols>" + "".join(f'<col min="{i}" max="{i}" width="{w}" customWidth="1"/>'
+                              for i, w in enumerate(widths, 1)) + "</cols>",
+           "<sheetData>"]
+    for r, row in enumerate(rows, 1):
+        cells = []
+        for c, value in enumerate(row, 1):
+            ref = f"{num_to_col(c)}{r}"
+            style = ' s="1"' if r == 1 else ""
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                cells.append(f'<c r="{ref}"{style}><v>{value}</v></c>')
+            elif value not in (None, ""):
+                cells.append(f'<c r="{ref}" t="inlineStr"{style}><is><t xml:space="preserve">'
+                             f'{_xml_text(value)}</t></is></c>')
+        out.append(f'<row r="{r}">' + "".join(cells) + "</row>")
+    out.append("</sheetData>")
+    if autofilter:
+        out.append(f'<autoFilter ref="A1:{num_to_col(len(widths))}{max(len(rows), 1)}"/>')
+    out.append("</worksheet>")
+    return "".join(out)
+
+
+def report_xlsx(summary_rows, errors):
+    """A small two-sheet workbook (Summary, Errors), written with the standard library only."""
+    columns = ["Tab", "Row", "SKU", "Column", "Current Value", "Error", "Rule"]
+    error_rows = [columns] + [[e[k] for k in columns] for e in errors]
+    sheets = [("Summary", _sheet_xml([["Item", "Value"]] + summary_rows, [28, 100])),
+              ("Errors", _sheet_xml(error_rows, [28, 7, 26, 44, 40, 44, 60], autofilter=True))]
+    last = f"$A$1:$G${max(len(error_rows), 1)}"
+    parts = {
+        "[Content_Types].xml":
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/styles.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+            + "".join(f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
+                      f'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                      for i in range(1, len(sheets) + 1))
+            + "</Types>",
+        "_rels/.rels":
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="xl/workbook.xml"/></Relationships>',
+        "xl/workbook.xml":
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<workbook xmlns="{MAIN_NS}" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+            + "".join(f'<sheet name="{n}" sheetId="{i}" r:id="rId{i}"/>' for i, (n, _) in enumerate(sheets, 1))
+            + '</sheets><definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="1" hidden="1">'
+            f"Errors!{last}</definedName></definedNames></workbook>",
+        "xl/_rels/workbook.xml.rels":
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + "".join(f'<Relationship Id="rId{i}" '
+                      f'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+                      f'Target="worksheets/sheet{i}.xml"/>' for i in range(1, len(sheets) + 1))
+            + f'<Relationship Id="rId{len(sheets) + 1}" '
+              'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" '
+              'Target="styles.xml"/></Relationships>',
+        "xl/styles.xml":
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<styleSheet xmlns="{MAIN_NS}">'
+            '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+            '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+            '<fills count="3"><fill><patternFill patternType="none"/></fill>'
+            '<fill><patternFill patternType="gray125"/></fill>'
+            '<fill><patternFill patternType="solid"><fgColor rgb="FFD9E1F2"/></patternFill></fill></fills>'
+            '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+            '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+            '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs>'
+            '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+            "</styleSheet>",
+    }
+    for i, (_, xml) in enumerate(sheets, 1):
+        parts[f"xl/worksheets/sheet{i}.xml"] = xml
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, text in parts.items():
+            z.writestr(name, text.encode("utf-8"))
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------- entry points
+
+def validate_walmart(source, name):
+    """Validate one Walmart masterfile. source: path or binary file-like; name: original file name.
+    Returns counts, errors (list of dicts), notes and the report workbook as bytes (report_xlsx)."""
+    report = WalmartReport()
+    with zipfile.ZipFile(source) as z:
+        paths = sheet_paths(z)
+        if PRODUCT_TAB not in paths:
+            raise ValueError(f"no '{PRODUCT_TAB}' tab (tabs: {', '.join(paths)}); is this a Walmart masterfile?")
+        sst = shared_strings(z)
+        if TRADE_TAB in paths:
+            check_trade(WalmartTab(z, paths, sst, TRADE_TAB), report)
+        else:
+            report.notes.append(f"No '{TRADE_TAB}' tab in this file, so it was not checked.")
+        product = WalmartTab(z, paths, sst, PRODUCT_TAB)
+        check_product(product, GreyCells(z, paths, sst, product, report.notes), report)
+
+    skus = {k: v for k, v in report.skus.items() if k}
+    with_errors = sum(1 for v in skus.values() if v)
+    file_level = sum(1 for e in report.errors if e["Row"] == "")
+    stem, _ = os.path.splitext(os.path.basename(name))
+    result = {
+        "kind": "validate",
+        "name": os.path.basename(name),
+        "stem": stem,
+        "skus_checked": len(skus),
+        "skus_passed": len(skus) - with_errors,
+        "skus_with_errors": with_errors,
+        "total_errors": len(report.errors),
+        "file_level_errors": file_level,
+        "errors": report.errors,
+        "notes": report.notes,
+    }
+    summary_rows = [["Masterfile", result["name"]],
+                    ["SKUs checked", result["skus_checked"]],
+                    ["SKUs passed", result["skus_passed"]],
+                    ["SKUs with errors", result["skus_with_errors"]],
+                    ["Total errors", result["total_errors"]]]
+    if file_level:
+        summary_rows.append(["of which column/section not found", file_level])
+    summary_rows += [["Note", n] for n in report.notes]
+    result["report_xlsx"] = report_xlsx(summary_rows, report.errors)
+    return result
+
+
+def report_name(result):
+    return f"{result['stem']} - Error Report.xlsx"
+
+
+VALIDATORS = {"walmart": validate_walmart}
+
+
 # ------------------------------------------------------------ command line
 
+def validate_file(path, args):
+    result = VALIDATORS[args.marketplace](path, path)
+    os.makedirs(args.out_dir, exist_ok=True)
+    out = os.path.join(args.out_dir, report_name(result))
+    if os.path.abspath(out) == os.path.abspath(path):
+        raise ValueError("output would overwrite the input file; choose another --out-dir")
+    with open(out, "wb") as f:
+        f.write(result["report_xlsx"])
+
+    print(path)
+    print(f"  SKUs checked: {result['skus_checked']}  passed: {result['skus_passed']}  "
+          f"with errors: {result['skus_with_errors']}  total errors: {result['total_errors']}")
+    for note in result["notes"]:
+        print(f"  Note: {note}")
+    for e in result["errors"][:args.top]:
+        print(f"    {e['Tab']} row {e['Row']} {e['SKU']}: {e['Column']} - {e['Error']} [{e['Rule']}]")
+    print(f"  Saved {out}")
+    return result["skus_checked"], result["skus_passed"], result["skus_with_errors"]
+
+
 def split_file(path, args):
-    result = split_workbook(path, path)
+    result = SPLITTERS[args.marketplace](path, path)
     os.makedirs(args.out_dir, exist_ok=True)
     saved = []
     for key, filename in output_names(result).items():
@@ -434,6 +1173,8 @@ def split_file(path, args):
     print(path)
     print(f"  SKUs: {result['total']}  Complete: {result['complete']}  Incomplete: {result['incomplete']}"
           + (f"  (blank rows skipped: {result['blank_rows']})" if result["blank_rows"] else ""))
+    for note in result["warnings"]:
+        print(f"  Note: {note}")
     for m in result["missing_counts"][:args.top]:
         print(f"    missing {m['attribute']} [{m['column']}]: {m['skus']} SKU(s)")
     for out in saved:
@@ -443,11 +1184,15 @@ def split_file(path, args):
 
 def main():
     parser = argparse.ArgumentParser(description="Split masterfiles into Complete and Incomplete SKUs "
-                                                 "using the template's red (mandatory) cells.")
+                                                 "using the template's mandatory (red) fields, or "
+                                                 "validate Walmart masterfiles (--marketplace walmart).")
     parser.add_argument("files", nargs="*", help="masterfile .xlsx paths")
+    parser.add_argument("-m", "--marketplace", choices=sorted(list(SPLITTERS) + list(VALIDATORS)),
+                        default="mirakl", help="which template rules to use (default: mirakl)")
     parser.add_argument("-l", "--list-file", help="text file with one masterfile path per line")
     parser.add_argument("-o", "--out-dir", default="split_output", help="output folder (default: split_output)")
-    parser.add_argument("--top", type=int, default=10, help="how many top missing attributes to print (default 10)")
+    parser.add_argument("--top", type=int, default=10,
+                        help="how many top missing attributes / errors to print (default 10)")
     args = parser.parse_args()
 
     targets = list(args.files)
@@ -457,11 +1202,13 @@ def main():
     if not targets:
         parser.error("provide at least one masterfile or --list-file")
 
+    validating = args.marketplace in VALIDATORS
+    run = validate_file if validating else split_file
     done = failed = 0
     grand = [0, 0, 0]
     for target in targets:
         try:
-            grand = [a + b for a, b in zip(grand, split_file(target, args))]
+            grand = [a + b for a, b in zip(grand, run(target, args))]
             done += 1
         except PermissionError as e:
             print(f"Failed {target}: {e} (is an output file open in Excel?)", file=sys.stderr)
@@ -470,8 +1217,12 @@ def main():
             print(f"Failed {target}: {e}", file=sys.stderr)
             failed += 1
 
-    print(f"Done. Files split: {done}, failed: {failed}. "
-          f"SKUs: {grand[0]}, Complete: {grand[1]}, Incomplete: {grand[2]}. Output: {args.out_dir}")
+    if validating:
+        print(f"Done. Files validated: {done}, failed: {failed}. "
+              f"SKUs checked: {grand[0]}, passed: {grand[1]}, with errors: {grand[2]}. Output: {args.out_dir}")
+    else:
+        print(f"Done. Files split: {done}, failed: {failed}. "
+              f"SKUs: {grand[0]}, Complete: {grand[1]}, Incomplete: {grand[2]}. Output: {args.out_dir}")
     sys.exit(1 if failed else 0)
 
 
