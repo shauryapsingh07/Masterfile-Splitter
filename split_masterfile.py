@@ -51,6 +51,12 @@ And the Noon validator (--marketplace noon): the NOON_MANDATORY columns must be 
 filled dropdown cell must be exactly a value of its list (Product Type per Family, Product
 Subtype per Product Type, as the template's INDIRECT dropdowns do).
 
+And the Mercado Libre validator (--marketplace mercadolibre): every tab except Help and Legal with a SKU
+header is a category, checked with its own rules: Title, SKU, Description, Warranty type, Photos, one
+Official Store column and one price always; plus the columns the tab's red rules paint when blank; the
+tab's red format rules (Title length, numbers, import declaration) also make a SKU Incomplete; strict
+dropdowns are reported only. Outputs keep every tab, with a per-category summary and a file list.
+
 Every marketplace gives the same outputs (finish_result): an error report (Row, SKU, Column,
 Current Value, Error, ...), a Summary CSV, and the Complete / Incomplete / Duplicate files.
 Any error -> Incomplete (TikTok warnings don't count; for Noon only blank mandatory fields count);
@@ -63,7 +69,8 @@ Used two ways:
     * command line:  python split_masterfile.py "Tesco UK All Catalog.xlsx" -o split
                      (--mode validate writes only the error report and summary)
     * Streamlit app: app.py calls split_workbook() / split_target() / validate_walmart() / validate_ebay()
-                     / validate_tiktok() / validate_noon(), and asks Validate or Split after the upload
+                     / validate_tiktok() / validate_noon() / validate_mercado_libre(), and asks Validate
+                     or Split after the upload
 
 Examples:
     python split_masterfile.py "Tesco UK All Catalog.xlsx"
@@ -73,10 +80,12 @@ Examples:
     python split_masterfile.py --marketplace ebay --region uk "eBay UK masterfile.xlsx" -o reports
     python split_masterfile.py --marketplace tiktok "TTS-Full-Prompt Template.xlsx" -o reports
     python split_masterfile.py --marketplace noon --mode validate "Noon-Full-Animigo-Uploaded.xlsx" -o reports
+    python split_masterfile.py --marketplace mercadolibre "ML-Full-Finis-90 SKUs.xlsx" -o split
     python split_masterfile.py -l files.txt
 """
 import argparse
 import csv
+import datetime
 import html
 import io
 import os
@@ -488,13 +497,25 @@ def xlsx_bytes(src, replace_name, replace_text):
     return xlsx_bytes_many(src, {replace_name: replace_text})
 
 
-def xlsx_bytes_many(src, replacements):
-    """Copy every part of the source workbook unchanged, except the replaced sheets {zip path: xml text}."""
+CALC_CHAIN = "xl/calcChain.xml"
+CALC_CHAIN_OVERRIDE_RE = re.compile(r'<Override\b[^>]*PartName="/xl/calcChain\.xml"[^>]*/>')
+CALC_CHAIN_REL_RE = re.compile(r'<Relationship\b[^>]*Target="(?:/xl/)?calcChain\.xml"[^>]*/>')
+
+
+def xlsx_bytes_many(src, replacements, drop_calc_chain=False):
+    """Copy every part of the source workbook unchanged, except the replaced sheets {zip path: xml text}.
+    drop_calc_chain: leave out Excel's list of formula cells (calcChain.xml), which no longer matches once
+    rows with formulas are removed; Excel rebuilds it when the file is opened."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
         for info in src.infolist():
+            if drop_calc_chain and info.filename == CALC_CHAIN:
+                continue
             data = (replacements[info.filename].encode("utf-8") if info.filename in replacements
                     else src.read(info.filename))
+            if drop_calc_chain and info.filename in ("[Content_Types].xml", "xl/_rels/workbook.xml.rels"):
+                text = data.decode("utf-8")
+                data = CALC_CHAIN_REL_RE.sub("", CALC_CHAIN_OVERRIDE_RE.sub("", text)).encode("utf-8")
             zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = info.external_attr
@@ -521,6 +542,11 @@ def summary_csv(result):
     w.writerow(["Blank rows skipped", result.get("blank_rows", 0)])
     for note in result["warnings"]:
         w.writerow(["Note", note])
+    if result.get("categories"):                   # Mercado Libre: one line per category tab
+        w.writerow([])
+        w.writerow(ML_CATEGORY_COLUMNS)
+        for row in result["categories"]:
+            w.writerow([row[k] for k in ML_CATEGORY_COLUMNS])
     w.writerow([])
     w.writerow(["Rank", "Missing attribute", "Column", "Attribute code", "SKUs missing it", "% of all SKUs"])
     for rank, m in enumerate(result["missing_counts"], 1):
@@ -635,6 +661,8 @@ def output_names(result):
              "incomplete_xlsx": f"{stem} - Incomplete{ext}"}
     if result.get("duplicate_xlsx"):               # only when some SKU / UPC / EAN / GTIN is duplicated
         names["duplicate_xlsx"] = f"{stem} - Duplicate{ext}"
+    if result.get("file_list_csv"):                # Mercado Libre: file names and SKU counts per category
+        names["file_list_csv"] = f"{stem} - File List.csv"
     names["summary_csv"] = f"{stem} - Summary.csv"
     return names
 
@@ -1936,6 +1964,445 @@ def validate_noon(source, name):
     return finish_result(source, result, [split], "Noon", COMMON_COLUMNS, COMMON_WIDTHS, incomplete_on="missing")
 
 
+# ================================================================ Mercado Libre validator
+# Every tab except Help and Legal that has a "SKU" header is a category, checked with its own rules:
+#   * always mandatory: Title, SKU, Description, Warranty type, Photos, at least one Official Store
+#     column (the columns under the "Official Store" section title) and at least one price that is a number
+#   * mandatory by colour: every column the tab's own red conditional-formatting rule paints when blank
+#   * the tab's red format rules (Title length, number-only columns, import declaration number) are
+#     errors too, and make the SKU Incomplete
+#   * a dropdown that only accepts its list: the value must be exactly in the list (reported only;
+#     it doesn't make the SKU Incomplete). Dropdowns that also accept typed values are not checked.
+# A row is a product when Title or SKU is filled. "Select" / "Type or choose a value" count as filled.
+# A Photos cell that holds only the template's formula counts as blank.
+# Duplicates (SKU, Universal product code) are checked across all category tabs.
+
+ML_RULES = "Mercado Libre"
+ML_SKIP_TABS = {"help", "legal"}
+ML_HEADER_SEARCH_ROWS = 15
+ML_FILLERS = {"select", "type or choose a value"}      # only used to spot rows with typed data
+ML_STORE_SECTION = "official store"
+ML_ALWAYS = [("Title", lambda k: k.startswith("title")),
+             ("SKU", lambda k: k == "sku"),
+             ("Description", lambda k: k.startswith("description")),
+             ("Warranty type", lambda k: k == "warranty type"),
+             ("Photos", lambda k: k.startswith("photos"))]
+ML_UPC = "Universal product code"
+ML_COLUMNS = ["Category", "Row", "SKU", "Column", "Current Value", "Error"]
+ML_WIDTHS = [24, 7, 26, 44, 40, 60]
+ML_CATEGORY_COLUMNS = ["Category", "SKUs", "Complete", "Incomplete", "Duplicate", "Errors"]
+
+ML_REQUIRED_RE = re.compile(r"\(\s*\*\s*required\s*\)", re.I)
+F_RE = re.compile(r"<f\b([^>]*?)(?:/>|>(.*?)</f>)", re.S)
+REF_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.$])(\$?)([A-Z]{1,3})(\$?)(\d+)(?![\w(!.])")
+FORMULA_STRING_RE = re.compile(r'("(?:[^"]|"")*")')
+ISNUMBER_REF_RE = re.compile(r"ISNUMBER\(\$?([A-Z]{1,3})\$?\d+\)")
+ML_LEN_OWN_RE = re.compile(r"^LEN\(INDIRECT\(ADDRESS\(ROW\(\),COLUMN\(\)\)\)\)>(\d+)$")
+ML_LEN_OTHER_RE = re.compile(r"^LEN\(INDIRECT\(ADDRESS\(ROW\(\)\+\(-?\d+\),COLUMN\(\)\+\(-?\d+\)\)\)\)>\d+$")
+ML_DECLARATION_LEN_RE = re.compile(r'LEN\(\$?[A-Z]{1,3}\$?\d+&""\)=(\d+)')
+ML_SQREF_RE = re.compile(r"^\$?([A-Z]{1,3})\$?(\d+)(?::\$?([A-Z]{1,3})\$?(\d+))?$")
+
+
+def _shift_refs(formula, dr, dc):
+    """Move the relative cell references of a formula by dr rows and dc columns, the way Excel
+    fills a shared formula into another cell. Text in quotes is left alone."""
+    if not (dr or dc):
+        return formula
+
+    def fix(m):
+        col_abs, col, row_abs, row = m.groups()
+        c = col_to_num(col) + (0 if col_abs else dc)
+        r = int(row) + (0 if row_abs else dr)
+        if c < 1 or r < 1:
+            return "#REF!"
+        return f"{col_abs}{num_to_col(c)}{row_abs}{r}"
+
+    parts = FORMULA_STRING_RE.split(formula)
+    return "".join(p if i % 2 else REF_TOKEN_RE.sub(fix, p) for i, p in enumerate(parts))
+
+
+def _unshare_formulas(rows):
+    """{row: row xml} with every shared formula written out in full in each cell, so rows can be
+    removed or moved without breaking the formulas of the rows that stay."""
+    masters = {}
+    for r, row_xml in rows.items():
+        for col, _, inner in _cells(row_xml):
+            if not inner or "<f" not in inner:
+                continue
+            m = F_RE.search(inner)
+            fa = attrs(m.group(1)) if m else {}
+            if m and fa.get("t") == "shared" and m.group(2) and "si" in fa:
+                masters.setdefault(fa["si"], (r, col, html.unescape(m.group(2))))
+
+    def fix_cell(cm):
+        inner = cm.group(2)
+        if not inner or "<f" not in inner:
+            return cm.group(0)
+        ref = REF_RE.match(attrs(cm.group(1)).get("r", ""))
+
+        def fix_f(fm):
+            fa = attrs(fm.group(1))
+            if fa.get("t") != "shared":
+                return fm.group(0)
+            if fm.group(2):                                  # the master cell: keep its own text
+                text = html.unescape(fm.group(2))
+            else:
+                master = masters.get(fa.get("si"))
+                if master is None:
+                    return fm.group(0)
+                mr, mc, text = master
+                if ref:
+                    text = _shift_refs(text, int(ref.group(2)) - mr, col_to_num(ref.group(1)) - mc)
+            keep = "".join(f' {k}="{v}"' for k, v in fa.items() if k not in ("t", "ref", "si"))
+            return f"<f{keep}>{html.escape(text, quote=False)}</f>"
+
+        new_inner = F_RE.sub(fix_f, inner)
+        if new_inner == inner:
+            return cm.group(0)
+        return f"<c{cm.group(1)}>{new_inner}</c>"
+
+    return {r: CELL_RE.sub(fix_cell, row_xml) if "<f" in row_xml else row_xml for r, row_xml in rows.items()}
+
+
+def _ml_label(text):
+    """Header text as shown in the report: one line, without '*' and '(*Required)'; a long header
+    with a colon is cut at the colon ('Title: include product, ...' -> 'Title')."""
+    t = " ".join(ML_REQUIRED_RE.sub("", text or "").replace("*", "").split())
+    if len(t) > 40 and ":" in t:
+        t = t.split(":", 1)[0].strip()
+    return t
+
+
+def _ml_cells(row_xml, sst):
+    """{column: (text, has a formula, is a number)} for one row."""
+    out = {}
+    for col, a, inner in _cells(row_xml):
+        text = cell_text(a, inner, sst)
+        out[col] = (text, bool(inner) and "<f" in inner, a.get("t", "n") == "n" and not is_blank(text))
+    return out
+
+
+def _sheet_states(z):
+    """{sheet name: state} ('visible', 'hidden' or 'veryHidden')."""
+    wb = ET.fromstring(z.read("xl/workbook.xml"))
+    return {s.get("name"): s.get("state", "visible") for s in wb.find("m:sheets", NS)}
+
+
+def _ml_red_dxfs(z):
+    """For each conditional-formatting style: True if it paints the cell red (pink fill or red text)."""
+    root = ET.fromstring(z.read("xl/styles.xml"))
+    dxfs = root.find("m:dxfs", NS)
+    out = []
+    for dxf in (dxfs if dxfs is not None else []):
+        fill = None
+        for tag in ("bgColor", "fgColor"):
+            fill = fill or _color_rgb(dxf.find(".//m:fill/m:patternFill/m:%s" % tag, NS))
+        font = _color_rgb(dxf.find("m:font/m:color", NS))
+        pink = bool(fill) and int(fill[0:2], 16) >= 0xE0 and \
+            int(fill[0:2], 16) - max(int(fill[2:4], 16), int(fill[4:6], 16)) >= 0x20
+        out.append(pink or is_red(font))
+    return out
+
+
+def _sqref_columns(sqref):
+    """[(column, first column of its range)] for every column of a space-separated sqref."""
+    cols = []
+    for part in sqref.split():
+        m = ML_SQREF_RE.match(part)
+        if m:
+            c1 = col_to_num(m.group(1))
+            for c in range(c1, col_to_num(m.group(3) or m.group(1)) + 1):
+                cols.append((c, c1))
+    return cols
+
+
+def _ml_red_rules(sheet_xml, red):
+    """Read the tab's red rules: (mandatory columns, price columns, {column: format checks}, unread).
+    Format checks: ('maxlen', n), ('number',), ('nonneg',), ('declaration', length)."""
+    mandatory, price, formats, unread = set(), [], {}, []
+    for block_attrs, body in CF_BLOCK_RE.findall(sheet_xml):
+        cols = _sqref_columns(attrs(block_attrs).get("sqref", ""))
+        for rule_attrs, rule_body in CFRULE_RE.findall(body):
+            d = attrs(rule_attrs).get("dxfId")
+            if d is None or not d.isdigit() or int(d) >= len(red) or not red[int(d)]:
+                continue
+            formula = html.unescape("".join(FORMULA_RE.findall(rule_body)))
+            if not formula or not cols:
+                continue
+            flat = re.sub(r"\s+", "", formula)
+            if flat.count("NOT(ISNUMBER(") >= 2:            # "at least one price must be a number"
+                for c in ISNUMBER_REF_RE.findall(flat):
+                    if col_to_num(c) not in price:
+                        price.append(col_to_num(c))
+                continue
+            if ML_LEN_OTHER_RE.match(flat):                  # length of another column: checked there
+                continue
+            own_len = ML_LEN_OWN_RE.match(flat)
+            if own_len and int(own_len.group(1)) == 0:       # "has any text": not a check of its own
+                continue
+            for c, first in cols:
+                f = _shift_refs(flat, 0, c - first)
+                L = num_to_col(c)
+                checks = []
+                blank = (re.search(rf'TRIM\(\$?{L}\$?\d+\)=""', f)
+                         or re.search(rf'(?<![A-Z$])\$?{L}\$?\d+=""', f)
+                         or re.search(rf'INDIRECT\("{L}"&ROW\(\)\)=""', f))
+                if own_len:
+                    checks.append(("maxlen", int(own_len.group(1))))
+                if "ISTEXT(INDIRECT(ADDRESS(ROW(),COLUMN())))" in f or re.search(rf"ISTEXT\(\$?{L}\$?\d+\)", f):
+                    checks.append(("number",))
+                if re.search(rf"(?<![A-Z$])\$?{L}\$?\d+<0", f):
+                    checks.append(("nonneg",))
+                if "SUBSTITUTE(" in f and "YEAR(TODAY())" in f:
+                    n = ML_DECLARATION_LEN_RE.search(f)
+                    checks.append(("declaration", int(n.group(1)) if n else 15))
+                if blank:
+                    mandatory.add(c)
+                elif not checks:
+                    unread.append((c, formula))
+                    continue
+                for check in checks:
+                    if check not in formats.setdefault(c, []):
+                        formats[c].append(check)
+    return mandatory, price, formats, unread
+
+
+def _ml_dropdowns(sheet_xml):
+    """{column: (list formula, strict)} for every list dropdown. strict = Excel refuses other values."""
+    items = []
+    for a, body in DV_RE.findall(sheet_xml):
+        f = FORMULA1_RE.search(body or "")
+        if attrs(a).get("type") == "list" and f:
+            items.append((attrs(a), attrs(a).get("sqref", ""), html.unescape(f.group(1))))
+    for a, body in X14_DV_RE.findall(sheet_xml):
+        f, sq = XM_F_RE.search(body), XM_SQREF_RE.search(body)
+        if attrs(a).get("type") == "list" and f and sq:
+            items.append((attrs(a), sq.group(1), html.unescape(f.group(1))))
+    found = {}
+    for a, sqref, formula in items:
+        strict = a.get("showErrorMessage") == "1" and a.get("errorStyle", "stop") == "stop"
+        for c, _ in _sqref_columns(sqref):
+            found.setdefault(c, (formula, strict))
+    return found
+
+
+def _ml_first_data(sheet_xml, header_row):
+    """First product row: where the template's dropdowns and checks start (below the instruction rows)."""
+    starts = Counter()
+    sqrefs = [attrs(a).get("sqref", "") for a, _ in DV_RE.findall(sheet_xml)]
+    sqrefs += [m.group(1) for m in XM_SQREF_RE.finditer(sheet_xml)]
+    for sqref in sqrefs:
+        for part in sqref.split():
+            m = ML_SQREF_RE.match(part)
+            if m and int(m.group(2)) > header_row:
+                starts[int(m.group(2))] += 1
+    return starts.most_common(1)[0][0] if starts else header_row + 1
+
+
+def _ml_declaration_ok(value, length):
+    """The template's import-declaration rule: `length` digits, starting with a year from 21 to this
+    year and then 01-99."""
+    v = value.strip()
+    if len(v) != length or not v.isdigit():
+        return False
+    year = int(v[:2])
+    return 21 <= year <= datetime.date.today().year % 100 and 1 <= int(v[2:4]) <= 99
+
+
+def validate_mercado_libre(source, name):
+    """Validate one Mercado Libre masterfile; every category tab is checked with its own rules.
+    Returns the same shape as the other validators (see finish_result), plus 'categories'."""
+    errors, notes, splits = [], [], []
+    with zipfile.ZipFile(source) as z:
+        paths = sheet_paths(z)
+        states = _sheet_states(z)
+        sst = shared_strings(z)
+        red = _ml_red_dxfs(z)
+        list_cache, sheet_cache = {}, {}
+
+        def list_values(src):
+            key = repr(src)
+            if key not in list_cache:
+                if src[0] == "fixed":
+                    list_cache[key] = set(src[1])
+                elif src[1] not in paths:
+                    list_cache[key] = None
+                else:
+                    _, list_sheet, c1, c2, r1, r2 = src
+                    if list_sheet not in sheet_cache:
+                        sheet_cache[list_sheet] = {r: c for r, _, c in
+                                                   read_rows(z.read(paths[list_sheet]).decode("utf-8"), sst)}
+                    data = sheet_cache[list_sheet]
+                    list_cache[key] = {data[r][c] for r in data if r >= r1 and (r2 is None or r <= r2)
+                                       for c in range(c1, c2 + 1) if not is_blank(data[r].get(c))}
+            return list_cache[key]
+
+        for tab, path in paths.items():
+            if norm(tab) in ML_SKIP_TABS:
+                continue
+            sheet_xml = z.read(path).decode("utf-8")
+            table = {}                                       # {row: {column: (text, formula?, number?)}}
+            prev = 0
+            for row_xml in split_sheet_xml(sheet_xml)[1]:
+                prev = row_number(row_xml, prev)
+                table[prev] = _ml_cells(row_xml, sst)
+            header_row = None
+            for r in sorted(table)[:ML_HEADER_SEARCH_ROWS]:
+                if any(_ml_label(v[0]).casefold() == "sku" for v in table[r].values()):
+                    header_row = r                           # the last header row holding "SKU"
+            if header_row is None:
+                if states.get(tab, "visible") == "visible":
+                    notes.append(f"Tab '{tab}' has no SKU header, so it was not checked (it is kept as it is).")
+                continue
+
+            text = lambda r, c: table.get(r, {}).get(c, ("", False, False))[0]
+            first = _ml_first_data(sheet_xml, header_row)
+            top = table[header_row]
+            labels = {}
+            for c in sorted(top):
+                here, above = _ml_label(text(header_row, c)), _ml_label(text(header_row - 1, c))
+                if here and above and above.casefold() != here.casefold():
+                    labels[c] = f"{here} - {above}"          # "Net proceeds in US$ - Chile"
+                else:
+                    labels[c] = here or above
+            keys = {c: _ml_label(text(header_row, c)).casefold() for c in top}
+            column = lambda c: f"{labels.get(c) or num_to_col(c)} ({num_to_col(c)})"
+
+            def not_found(what):
+                errors.append({"Tab": tab, "Row": "", "SKU": "", "Column": what, "Current Value": "",
+                               "Error": "Column not found"})
+
+            always = {}
+            for label, test in ML_ALWAYS:
+                c = next((c for c in sorted(keys) if keys[c] and test(keys[c])), None)
+                if c is None:
+                    not_found(label)
+                else:
+                    always[label] = c
+            sku_col, title_col, photos_col = always.get("SKU"), always.get("Title"), always.get("Photos")
+
+            # Official Store: the columns under the "Official Store" section title (rows above the header)
+            store_cols = []
+            for r in sorted(table):
+                if r >= header_row:
+                    break
+                row = table[r]
+                start = next((c for c in sorted(row) if norm(row[c][0]) == ML_STORE_SECTION), None)
+                if start:
+                    later = [c for c in sorted(row) if c > start and not is_blank(row[c][0])]
+                    end = (later[0] - 1) if later else max(top)
+                    store_cols = [c for c in range(start, end + 1) if c in top and keys.get(c)]
+                    break
+            if not store_cols:
+                not_found("Official Store")
+
+            mandatory, price_cols, formats, unread = _ml_red_rules(sheet_xml, red)
+            if not price_cols:
+                price_cols = [c for c in sorted(keys) if keys[c].startswith(("listing price", "net proceeds"))]
+            if not price_cols:
+                not_found("Price")
+            mandatory |= set(always.values())
+            mandatory -= set(store_cols) | set(price_cols)
+            if unread:
+                notes.append(f"'{tab}': a red rule could not be read for "
+                             + ", ".join(column(c) for c, _ in unread) + ", so it was not checked.")
+
+            dropdowns, loose, unread_lists = {}, [], []
+            for c, (formula, strict) in sorted(_ml_dropdowns(sheet_xml).items()):
+                if c not in top:
+                    continue
+                if not strict:
+                    loose.append(c)
+                    continue
+                src = _tt_parse_list(formula)
+                allowed = list_values(src) if src and src[0] in ("fixed", "range") else None
+                if allowed is None:
+                    unread_lists.append(c)
+                else:
+                    dropdowns[c] = allowed
+            if unread_lists:
+                notes.append(f"'{tab}': these dropdowns use a list this tool can't read, so they were not "
+                             "checked: " + ", ".join(column(c) for c in unread_lists) + ".")
+            if loose:
+                notes.append(f"'{tab}': these dropdowns also accept typed values, so they were not checked "
+                             "against their list: " + ", ".join(column(c) for c in loose) + ".")
+
+            id_cols = {}
+            if sku_col:
+                id_cols[sku_col] = "SKU"
+            upc = next((c for c in sorted(keys) if keys[c].startswith(ML_UPC.casefold())
+                        or keys[c] in ID_HEADERS and c != sku_col), None)
+            if upc:
+                id_cols[upc] = ML_UPC
+
+            rows, sku_of, skipped = [], {}, 0
+            for r in sorted(table):
+                if r < first:
+                    continue
+                if is_blank(text(r, title_col)) and is_blank(text(r, sku_col)):
+                    typed = [v for v, f, _ in table[r].values()
+                             if not f and not is_blank(v) and norm(v) not in ML_FILLERS]
+                    skipped += bool(typed)
+                    continue
+                rows.append(r)
+                sku = text(r, sku_col).strip()
+                sku_of[r] = sku
+                cell = lambda c: table[r].get(c, ("", False, False))
+                found = []
+                for c in sorted(mandatory):
+                    value, formula, _ = cell(c)
+                    if is_blank(value) or (c == photos_col and formula):
+                        found.append((c, {"Column": column(c), "Current Value": value, "Error": "Must be filled in",
+                                          "_label": labels.get(c) or num_to_col(c), "_col": c}))
+                if store_cols and all(is_blank(cell(c)[0]) for c in store_cols):
+                    found.append((store_cols[0], {
+                        "Column": "Official Store (" + ", ".join(num_to_col(c) for c in store_cols) + ")",
+                        "Current Value": "", "Error": "At least one Official Store column must be filled in",
+                        "_label": "Official Store"}))
+                if price_cols and not any(cell(c)[2] for c in price_cols):
+                    found.append((min(price_cols), {
+                        "Column": "Price (" + ", ".join(num_to_col(c) for c in price_cols) + ")",
+                        "Current Value": "", "Error": "At least one price must be filled in (as a number)",
+                        "_label": "Price"}))
+                for c in sorted(formats):
+                    value, _, is_number = cell(c)
+                    if is_blank(value):
+                        continue
+                    problem = None
+                    for check in formats[c]:
+                        if check[0] == "maxlen" and len(value) > check[1]:
+                            problem = f"Too long: {len(value)} characters (max {check[1]})"
+                        elif check[0] in ("number", "nonneg") and not is_number:
+                            problem = "Must be a number"
+                        elif check[0] == "nonneg" and is_number and float(value) < 0:
+                            problem = "Must be 0 or more"
+                        elif check[0] == "declaration" and not _ml_declaration_ok(value, check[1]):
+                            problem = (f"Must be {check[1]} digits, starting with a year from 21 to "
+                                       f"{datetime.date.today().year % 100:02d}")
+                        if problem:
+                            break
+                    if problem:
+                        found.append((c, {"Column": column(c), "Current Value": value, "Error": problem, "_col": c}))
+                for c in sorted(dropdowns):
+                    value = cell(c)[0]
+                    if not is_blank(value) and value not in dropdowns[c]:
+                        found.append((c, {"Column": column(c), "Current Value": value,
+                                          "Error": "Not in the dropdown list", "_col": c, "_report_only": True}))
+                for _, e in sorted(found, key=lambda x: x[0]):
+                    errors.append({"Tab": tab, "Row": r, "SKU": sku, **e})
+
+            splits.append({"tab": tab, "path": path, "first_data": first, "label_row": header_row,
+                           "label_rows": {header_row}, "rows": rows, "sku": sku_of, "skipped": skipped,
+                           "skip_reason": "have data but no Title or SKU", "labels": labels, "codes": {},
+                           "id_cols": id_cols, "unshare": True})
+    if not splits:
+        raise ValueError("no category tab with a SKU header found; is this a Mercado Libre masterfile?")
+
+    stem, _ = os.path.splitext(os.path.basename(name))
+    result = {"kind": "validate", "name": os.path.basename(name), "stem": stem, "errors": errors, "notes": notes}
+    return finish_result(source, result, splits, ML_RULES, ML_COLUMNS, ML_WIDTHS, categories=True)
+
+
 # ================================================================ Error report, duplicates and split (all marketplaces)
 # Every marketplace ends in finish_result(), which gives the same outputs for all of them:
 #   * duplicate check: a SKU / UPC / EAN / GTIN value (ID_HEADERS, exact text as provided, blanks
@@ -2017,7 +2484,27 @@ def _counts_as_missing(e):
     return _is_missing(e.get("Error")) or "_label" in e
 
 
-def finish_result(source, result, sheets, rules_name, columns, widths, incomplete_on="any"):
+def _duplicates_across(sheets, parsed):
+    """Mercado Libre: {(sheet index, row): [(column, header, value, [(sheet index, row), ...])]} for the
+    id_cols of every sheet together, so the same SKU / UPC in two category tabs is a duplicate too."""
+    where = {}
+    for i, s in enumerate(sheets):
+        cells = parsed[i][3]
+        for c, label in sorted(s.get("id_cols", {}).items()):
+            for r in s["rows"]:
+                value = cells.get(r, {}).get(c)
+                if not is_blank(value):
+                    where.setdefault((label.casefold(), value), []).append((i, r, c, label))
+    found = {}
+    for (_, value), hits in where.items():
+        if len(hits) > 1:
+            for i, r, c, label in hits:
+                found.setdefault((i, r), []).append(
+                    (c, label, value, [(j, r2) for j, r2, _, _ in hits if (j, r2) != (i, r)]))
+    return found
+
+
+def finish_result(source, result, sheets, rules_name, columns, widths, incomplete_on="any", categories=False):
     """Finish a marketplace result: duplicate check, counts, error report, Summary CSV and the
     Complete / Incomplete / Duplicate files.
 
@@ -2029,11 +2516,17 @@ def finish_result(source, result, sheets, rules_name, columns, widths, incomplet
     row numbers), sku ({row: SKU}), skipped (rows left out), optional skip_reason, label_rows
     (None = every header row gets the Missing Attributes heading), labels / codes ({col: text}).
     The first sheet is the one counted in the summary.
-    incomplete_on: "any" = any error makes a SKU Incomplete; "missing" = only blank mandatory fields."""
+    incomplete_on: "any" = any error makes a SKU Incomplete; "missing" = only blank mandatory fields.
+    Errors with "_report_only" are listed but never make a SKU Incomplete.
+    categories (Mercado Libre): every sheet is its own category of different products: rows are counted
+    per tab, a "Column not found" applies to its own tab only, duplicates are checked across all tabs
+    (sheet key id_cols {column: name}), and the result gets 'categories' and the file list. A sheet with
+    "unshare" has its shared formulas written out in full, and calcChain.xml is left out of the outputs."""
     errors = result["errors"]
     notes = result["notes"] = list(result.get("notes", []))
-    several_tabs = len(sheets) > 1
+    several_tabs = len(sheets) > 1 and not categories
     is_warning = lambda e: str(e.get("Error", "")).startswith(WARNING_PREFIX)
+    fix_formulas = any(s.get("unshare") for s in sheets)
 
     with zipfile.ZipFile(source) as z:
         sst = shared_strings(z)
@@ -2044,13 +2537,27 @@ def finish_result(source, result, sheets, rules_name, columns, widths, incomplet
             for row_xml in row_xmls:
                 prev = row_number(row_xml, prev)
                 rows[prev] = row_xml
+            if s.get("unshare"):
+                rows = _unshare_formulas(rows)
             cells = {r: parse_cells(rows[r], sst) for r in set(s["rows"]) | {s["label_row"]} if r in rows}
             parsed.append((prefix, rows, suffix, cells))
 
         # ---- duplicates: every copy is reported and goes to the Duplicate file
         first_dup = len(errors)
         dup_rows = []
-        for s, (_, _, _, cells) in zip(sheets, parsed):
+        if categories:
+            found_all = _duplicates_across(sheets, parsed)
+            dup_rows = [{r for (j, r) in found_all if j == i} for i in range(len(sheets))]
+            for i, r in sorted(found_all):
+                s = sheets[i]
+                for c, label, value, others in found_all[(i, r)]:
+                    where = ", ".join(f"row {r2}" if j == i else f"'{sheets[j]['tab']}' row {r2}"
+                                      for j, r2 in others)
+                    errors.append({"Tab": s["tab"], "Row": r, "SKU": s["sku"].get(r, ""),
+                                   "Column": f"{label} ({num_to_col(c)})", "Current Value": value,
+                                   "Expected Value": "", "Error": f"Duplicate {label} - same value in {where}",
+                                   "Rule": DUPLICATE_RULE})
+        for s, (_, _, _, cells) in ([] if categories else zip(sheets, parsed)):
             found = find_duplicates(cells, s["label_row"], s["rows"])
             dup_rows.append(set(found))
             for r in sorted(found):
@@ -2069,13 +2576,13 @@ def finish_result(source, result, sheets, rules_name, columns, widths, incomplet
                         for s, d in zip(sheets, dup_rows)]
 
         # ---- which errors make a SKU Incomplete
-        file_missing, by_row, bad_skus = [], {}, set()
+        file_missing, by_row, bad_skus = {}, {}, set()     # file_missing: {tab (categories) or None: [...]}
         for e in errors[:first_dup]:
-            if is_warning(e) or (incomplete_on == "missing" and not _counts_as_missing(e)):
+            if is_warning(e) or e.get("_report_only") or (incomplete_on == "missing" and not _counts_as_missing(e)):
                 continue
             if e["Row"] == "":
                 label, letters = _column_label(e["Column"])
-                file_missing.append((label, letters, label))
+                file_missing.setdefault(e.get("Tab") if categories else None, []).append((label, letters, label))
                 continue
             by_row.setdefault((e.get("Tab"), e["Row"]), []).append(e)
             if e.get("SKU"):
@@ -2085,17 +2592,18 @@ def finish_result(source, result, sheets, rules_name, columns, widths, incomplet
         for s, dups in zip(sheets, dup_rows):
             complete, incomplete, duplicate, missing = [], [], [], {}
             labels = s.get("labels", {})
+            tab_missing = file_missing.get(s["tab"] if categories else None, [])
             for r in s["rows"]:
                 if r in dups:
                     duplicate.append(r)
                     continue
                 here = by_row.get((s["tab"], r), [])
-                if not (file_missing or here or (several_tabs and s["sku"].get(r, "") in bad_skus)):
+                if not (tab_missing or here or (several_tabs and s["sku"].get(r, "") in bad_skus)):
                     complete.append(r)
                     continue
                 names, seen = [], set()
-                for shown, letters, attribute in file_missing + [_missing_entry(e, labels) for e in here
-                                                                 if _counts_as_missing(e)]:
+                for shown, letters, attribute in tab_missing + [_missing_entry(e, labels) for e in here
+                                                                if _counts_as_missing(e)]:
                     if (shown, letters) in seen:
                         continue
                     seen.add((shown, letters))
@@ -2120,14 +2628,17 @@ def finish_result(source, result, sheets, rules_name, columns, widths, incomplet
                 first_data=s["first_data"], label_rows=label_rows)
             parts["duplicate_xlsx"][s["path"]] = build_sheet(prefix, header, pick(duplicate), suffix, last_col,
                                                              first_data=s["first_data"])
-        result["complete_xlsx"] = xlsx_bytes_many(z, parts["complete_xlsx"])
-        result["incomplete_xlsx"] = xlsx_bytes_many(z, parts["incomplete_xlsx"])
-        result["duplicate_xlsx"] = (xlsx_bytes_many(z, parts["duplicate_xlsx"])
+        result["complete_xlsx"] = xlsx_bytes_many(z, parts["complete_xlsx"], fix_formulas)
+        result["incomplete_xlsx"] = xlsx_bytes_many(z, parts["incomplete_xlsx"], fix_formulas)
+        result["duplicate_xlsx"] = (xlsx_bytes_many(z, parts["duplicate_xlsx"], fix_formulas)
                                     if any(plan[2] for plan in plans) else None)
 
-    # ---- counts (Walmart counts SKUs across both tabs; the others count rows)
+    # ---- counts (Walmart counts SKUs across both tabs; Mercado Libre rows of every tab; the others rows)
     row_errors = [e for e in errors if e["Row"] != "" and not is_warning(e)]
-    if several_tabs:
+    if categories:
+        units = {(s["tab"], r) for s in sheets for r in s["rows"]}
+        bad_units = {(e.get("Tab"), e["Row"]) for e in row_errors} & units
+    elif several_tabs:
         units = {s["sku"].get(r, "") for s in sheets for r in s["rows"]} - {""}
         bad_units = {e.get("SKU", "") for e in row_errors} & units
     else:
@@ -2135,10 +2646,13 @@ def finish_result(source, result, sheets, rules_name, columns, widths, incomplet
         bad_units = {e["Row"] for e in row_errors} & units
     warnings = sum(1 for e in errors if is_warning(e))
     file_level = sum(1 for e in errors if e["Row"] == "")
-    complete, incomplete, duplicate, _ = plans[0]
+    if categories:
+        complete, incomplete, duplicate = ([x for plan in plans for x in plan[k]] for k in range(3))
+    else:
+        complete, incomplete, duplicate, _ = plans[0]
     for s in sheets:
         if s.get("skipped"):
-            where = f" in '{s['tab']}'" if several_tabs else ""
+            where = f" in '{s['tab']}'" if several_tabs or categories else ""
             notes.append(f"{s['skipped']} row(s){where} {s.get('skip_reason', 'have data but no SKU')}, "
                          "so they were left out of every output file.")
     first_tab = sheets[0]["tab"]
@@ -2159,9 +2673,10 @@ def finish_result(source, result, sheets, rules_name, columns, widths, incomplet
         "incomplete": len(incomplete),
         "duplicate": len(duplicate),
         "missing_counts": [
-            {"attribute": attribute + (f" [{tab}]" if several_tabs and tab != first_tab else ""),
+            {"attribute": attribute + (f" [{tab}]" if categories or (several_tabs and tab != first_tab) else ""),
              "column": letters,
-             "code": codes.get(col_to_num(letters), "") if letters.isalpha() and tab == first_tab else "",
+             "code": codes.get(col_to_num(letters), "") if letters.isalpha() and tab == first_tab
+             and not categories else "",
              "skus": n}
             for (tab, attribute, letters), n in counts.most_common()],
         "report_columns": columns,
@@ -2185,13 +2700,42 @@ def finish_result(source, result, sheets, rules_name, columns, widths, incomplet
     summary += [["Complete SKUs", result["complete"]],
                 ["Incomplete SKUs", result["incomplete"]],
                 ["Duplicate SKUs", result["duplicate"]]]
+    if categories:
+        per = []
+        for s, plan in zip(sheets, plans):
+            per.append({"Category": s["tab"], "SKUs": sum(len(plan[k]) for k in range(3)),
+                        "Complete": len(plan[0]), "Incomplete": len(plan[1]), "Duplicate": len(plan[2]),
+                        "Errors": sum(1 for e in errors if e.get("Tab") == s["tab"] and not is_warning(e))})
+        result["categories"] = per
+        for e in errors:
+            e["Category"] = e.get("Tab", "")
+        summary += [[f"Category: {p['Category']}",
+                     f"{p['SKUs']} SKUs - {p['Complete']} Complete, {p['Incomplete']} Incomplete, "
+                     f"{p['Duplicate']} Duplicate, {p['Errors']} errors"] for p in per]
     summary += [["Note", n] for n in notes]
     result["report_xlsx"] = report_xlsx(summary, errors, columns, widths, yellow_rows=result["yellow_rows"])
     result["summary_csv"] = summary_csv({**result, "warnings": notes}).encode("utf-8")
+    if categories:                     # the split files' names and SKU counts per category
+        names = output_names(result)
+        listing = []
+        for key, k in (("complete_xlsx", 0), ("incomplete_xlsx", 1), ("duplicate_xlsx", 2)):
+            if key not in names:
+                continue
+            listing += [{"File": names[key], "Category": s["tab"], "SKUs": len(plan[k])}
+                        for s, plan in zip(sheets, plans)]
+            listing.append({"File": names[key], "Category": "All categories",
+                            "SKUs": sum(len(plan[k]) for plan in plans)})
+        buf = io.StringIO()
+        w = csv.writer(buf, lineterminator="\n")
+        w.writerow(["File", "Category", "SKUs"])
+        w.writerows([x["File"], x["Category"], x["SKUs"]] for x in listing)
+        result["file_list"] = listing
+        result["file_list_csv"] = ("﻿" + buf.getvalue()).encode("utf-8")
     return result
 
 
-VALIDATORS = {"walmart": validate_walmart, "ebay": validate_ebay, "tiktok": validate_tiktok, "noon": validate_noon}
+VALIDATORS = {"walmart": validate_walmart, "ebay": validate_ebay, "tiktok": validate_tiktok, "noon": validate_noon,
+              "mercadolibre": validate_mercado_libre}
 RUNNERS = {**SPLITTERS, **VALIDATORS}          # every marketplace gives the same outputs
 EBAY_CLI_REGIONS = {r.split()[-1].lower(): r for r in EBAY_RULES}     # "us" -> "eBay US"
 

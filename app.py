@@ -18,7 +18,7 @@ importlib.reload(split_masterfile)
 
 from split_masterfile import (EBAY_ANY, EBAY_BLANK, EBAY_RULES, NOON_MANDATORY, TARGET_RULES, YELLOW_RGB,
                               output_names, report_name, split_target, split_workbook, validate_ebay,
-                              validate_noon, validate_tiktok, validate_walmart)
+                              validate_mercado_libre, validate_noon, validate_tiktok, validate_walmart)
 
 MODE_VALIDATE = "Validate (error report + summary)"
 MODE_SPLIT = "Split into Complete / Incomplete"
@@ -108,6 +108,25 @@ MARKETPLACES = {
                  "Incomplete.\n"
                  "- Every other column is optional.\n\n"
                  "Cells holding only spaces count as blank. Values are never changed or guessed.",
+    },
+    "Mercado Libre": {
+        "splitter": validate_mercado_libre,
+        "note": "Mercado Libre templates. Every tab except Help and Legal with a SKU header is a category, "
+                "checked with its own rules. Columns are found by header name; the file is not changed.",
+        "rules": "Every row with a **Title** or **SKU** in a category tab is checked with that tab's rules:\n"
+                 "- **Always mandatory:** Title, SKU, Description, Warranty type, Photos, at least one "
+                 "**Official Store** column and at least one **price** filled in as a number\n"
+                 "- **Mandatory by colour:** every column the tab highlights in **red** when blank (read "
+                 "separately for each category)\n"
+                 "- **Format checks** (also make a SKU Incomplete): the tab's red rules, such as Title over 60 "
+                 "characters, number-only columns and the import declaration number\n"
+                 "- **Dropdowns:** a value must be in the dropdown list (listed in the error report, doesn't make "
+                 "a SKU Incomplete). Dropdowns that also accept typed values are not checked\n"
+                 "- **Photos:** a cell holding only the template's formula counts as blank\n"
+                 "- \"Select\" and \"Type or choose a value\" count as filled; cells holding only spaces count "
+                 "as blank\n\n"
+                 "The split files keep every tab (Help, Legal and the dropdown lists too); each category tab "
+                 "holds only its own SKUs. Values are never changed or guessed.",
     },
     "Walmart US": {
         "splitter": validate_walmart,
@@ -209,6 +228,8 @@ def downloads(res):
                   ("Incomplete SKUs (.xlsx)", names["incomplete_xlsx"], res["incomplete_xlsx"], XLSX_MIME)]
         if "duplicate_xlsx" in names:
             items.append(("Duplicate SKUs (.xlsx)", names["duplicate_xlsx"], res["duplicate_xlsx"], XLSX_MIME))
+        if "file_list_csv" in names:
+            items.append(("File list (.csv)", names["file_list_csv"], res["file_list_csv"], "text/csv"))
     items += [("Error report (.xlsx)", report_name(res), res["report_xlsx"], XLSX_MIME),
               ("Summary report (.csv)", names["summary_csv"], res["summary_csv"], "text/csv")]
     return items
@@ -257,15 +278,25 @@ for res in results:
     if res.get("blank_rows"):
         st.caption(f"{res['blank_rows']} completely blank row(s) were skipped.")
     if res["file_level_errors"]:
-        st.warning(f"{res['file_level_errors']} listed column(s) or section(s) were not found in this file; "
-                   "they are at the top of the error table" + (", and every SKU is Incomplete." if SPLIT else "."))
+        if res.get("categories"):
+            st.warning(f"{res['file_level_errors']} listed column(s) were not found; they are listed first for "
+                       "their category" + (", and every SKU of that category is Incomplete." if SPLIT else "."))
+        else:
+            st.warning(f"{res['file_level_errors']} listed column(s) or section(s) were not found in this file; "
+                       "they are at the top of the error table" + (", and every SKU is Incomplete." if SPLIT else "."))
     for note in res["notes"]:
         st.info(note)
+    if res.get("categories"):
+        st.markdown("**Summary by category**")
+        st.dataframe(res["categories"], hide_index=True, use_container_width=True)
 
     items = downloads(res)
     for col, (label, filename, data, mime) in zip(st.columns(len(items)), items):
         col.download_button(label, data, file_name=filename, mime=mime,
                             key=f"{label}-{res['name']}-{region}", use_container_width=True)
+    if SPLIT and res.get("file_list"):
+        st.markdown("**Split files** (all of them are in the .zip above)")
+        st.dataframe(res["file_list"], hide_index=True, use_container_width=True)
 
     if SPLIT:
         if res["missing_counts"]:

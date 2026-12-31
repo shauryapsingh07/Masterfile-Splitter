@@ -14,7 +14,8 @@ The app opens with a **Marketplace** dropdown. Each marketplace has its own rule
 | eBay (US, UK, DE, AU) | Built, see "eBay validator" |
 | TikTok | Built, see "TikTok validator" |
 | Noon | Built, see "Noon validator" |
-| Bol, cDiscount, Zalando, Allegro, OTTO, Walmart CA, Mercado Libre | In the dropdown, logic not built yet |
+| Mercado Libre | Built, see "Mercado Libre validator" |
+| Bol, cDiscount, Zalando, Allegro, OTTO, Walmart CA | In the dropdown, logic not built yet |
 
 ## Validate or Split (every marketplace)
 
@@ -152,6 +153,20 @@ The fixed rules are the `TT_*` settings in the "TikTok validator" section of `sp
 
 The list is `NOON_MANDATORY` in the "Noon validator" section of `split_masterfile.py`.
 
+## Mercado Libre validator
+
+- **Categories:** every tab except Help and Legal that has a **SKU** header is a category (for example Floating Belts, Sports Bags, Goggles - Snorkels), and each one is checked with its own rules. A category tab added in a later file is read the same way. The hidden dropdown-list tab is not checked.
+- **How it reads a tab:** the header row is the last row near the top with a **SKU** header (row 4). Columns are found by header name, so they can be in different places in each category. Product rows start where the template's dropdowns start (row 7 or 8, below the instruction rows).
+- **Which rows:** a row is a product when **Title** or **SKU** is filled. Rows with typed data but no Title or SKU are left out and counted in a note.
+- **Always mandatory:** Title, SKU, Description, Warranty type, Photos, at least one **Official Store** column (the columns under the "Official Store" section title), and at least one **price** filled in as a number.
+- **Mandatory by colour:** every column the tab's own red rule paints when it is blank, read separately for each category.
+- **Format checks:** the tab's other red rules: Title over 60 characters, number-only columns (Warranty time, sizes, package weight and dimensions, which must also be 0 or more) and the import declaration number (15 digits, starting with a year from 21 to this year). They are errors and make the SKU Incomplete.
+- **Dropdowns:** in a dropdown that only accepts its list, the value must be exactly in the list. A wrong value is listed in the error report but doesn't make the SKU Incomplete. Dropdowns that also accept typed values, such as the colour, aren't checked against their list, and a note names them.
+- **Blank and filled:** "Select" and "Type or choose a value" count as filled. Cells holding only spaces count as blank. A **Photos** cell that holds only the template's formula counts as blank.
+- **Column not found:** only the SKUs of that category become Incomplete.
+- **Duplicates:** SKU and Universal product code are checked across all category tabs together.
+- **Outputs:** the error report has a Category column (Category, Row, SKU, Column, Current Value, Error), and the summary has a line per category. When you split, each file keeps every tab (Help, Legal and the dropdown lists too), each category tab holds only its own SKUs, and `<name> - File List.csv` lists every split file with its SKU count per category. The template's formulas are copied as they are, and Excel rebuilds its formula list when the file opens.
+
 ## Complete / Incomplete (every marketplace)
 
 - **Complete:** the SKU has no errors. TikTok's yellow warnings don't count as errors. For Noon, only blank mandatory fields count.
@@ -189,6 +204,7 @@ A SKU is Complete when every mandatory cell has a value. These rules are in `TAR
 | `<name> - Complete.xlsx` | Complete SKUs in the original template, ready to upload |
 | `<name> - Incomplete.xlsx` | Incomplete SKUs in the original template, with a **Missing Attributes** column added after the last column |
 | `<name> - Duplicate.xlsx` | SKUs with a duplicated SKU / UPC / EAN / GTIN value, in the original template (only when there are duplicates) |
+| `<name> - File List.csv` | Mercado Libre only: every split file with its SKU count per category |
 | `<name> - Error Report.xlsx` | Summary and every error, duplicates in yellow |
 | `<name> - Summary.csv` | Total, Complete, Incomplete and Duplicate counts, error counts, plus every missing attribute ranked by how many SKUs miss it |
 
@@ -223,12 +239,13 @@ python split_masterfile.py --marketplace walmart "Walmart-Full-Swanson-22 SKUs-U
 python split_masterfile.py --marketplace ebay --region uk "eBay UK masterfile.xlsx" -o reports
 python split_masterfile.py --marketplace tiktok "TTS-Full-Prompt Template.xlsx" -o reports
 python split_masterfile.py --marketplace noon --mode validate "Noon-Full-Animigo-Uploaded.xlsx" -o reports
+python split_masterfile.py --marketplace mercadolibre "ML-Full-Finis-90 SKUs.xlsx" -o split
 ```
 
 | Option | Description |
 |---|---|
 | `files` | One or more masterfile paths |
-| `-m`, `--marketplace` | `mirakl` (default), `target`, `walmart`, `ebay`, `tiktok` or `noon` |
+| `-m`, `--marketplace` | `mirakl` (default), `target`, `walmart`, `ebay`, `tiktok`, `noon` or `mercadolibre` |
 | `--mode` | `split` (default): every file; `validate`: only the error report and summary |
 | `-r`, `--region` | eBay region: `us`, `uk`, `de` or `au` (required with `ebay`) |
 | `-l`, `--list-file` | Text file with one masterfile path per line (`#` lines ignored) |
