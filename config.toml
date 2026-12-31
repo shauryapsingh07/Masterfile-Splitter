@@ -1,0 +1,5 @@
+[client]
+# Never show code or stack traces on the page; the details are in the app log (Manage app).
+showErrorDetails = false
+# Hide the developer options in the app menu.
+toolbarMode = "viewer"
