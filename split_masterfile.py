@@ -37,15 +37,21 @@ name, only rows with a SKU are checked, and cells holding only spaces count as b
       E. Batteries Included = Yes -> Battery Size filled, and when the battery type is lithium at least
          one Lithium Ion / Lithium Metal battery field filled; No -> all of those blank.
 
+It also holds the eBay validator (--marketplace ebay --region us|uk|de|au). Each region has its
+own list in EBAY_RULES: a column is mandatory (any value), mandatory with one exact value
+(capital letters and spaces at the start or end are ignored), or must be blank. It writes an
+error report and never changes the masterfile.
+
 Used two ways:
     * command line:  python split_masterfile.py "Tesco UK All Catalog.xlsx" -o split
-    * Streamlit app: app.py calls split_workbook() / split_target() / validate_walmart()
+    * Streamlit app: app.py calls split_workbook() / split_target() / validate_walmart() / validate_ebay()
 
 Examples:
     python split_masterfile.py "Tesco UK All Catalog.xlsx"
     python split_masterfile.py "Tesco UK All Catalog.xlsx" "Macy's All Catalog.xlsx" -o split
     python split_masterfile.py --marketplace target "Item Type Template Dietary Supplements.xlsx"
     python split_masterfile.py --marketplace walmart "Walmart-Full-Swanson-22 SKUs-Updated.xlsx" -o reports
+    python split_masterfile.py --marketplace ebay --region uk "eBay UK masterfile.xlsx" -o reports
     python split_masterfile.py -l files.txt
 """
 import argparse
@@ -1016,13 +1022,16 @@ def _sheet_xml(rows, widths, autofilter=False):
     return "".join(out)
 
 
-def report_xlsx(summary_rows, errors):
+WALMART_COLUMNS = ["Tab", "Row", "SKU", "Column", "Current Value", "Error", "Rule"]
+WALMART_WIDTHS = [28, 7, 26, 44, 40, 44, 60]
+
+
+def report_xlsx(summary_rows, errors, columns=WALMART_COLUMNS, widths=WALMART_WIDTHS):
     """A small two-sheet workbook (Summary, Errors), written with the standard library only."""
-    columns = ["Tab", "Row", "SKU", "Column", "Current Value", "Error", "Rule"]
     error_rows = [columns] + [[e[k] for k in columns] for e in errors]
     sheets = [("Summary", _sheet_xml([["Item", "Value"]] + summary_rows, [28, 100])),
-              ("Errors", _sheet_xml(error_rows, [28, 7, 26, 44, 40, 44, 60], autofilter=True))]
-    last = f"$A$1:$G${max(len(error_rows), 1)}"
+              ("Errors", _sheet_xml(error_rows, widths, autofilter=True))]
+    last = f"$A$1:${num_to_col(len(columns))}${max(len(error_rows), 1)}"
     parts = {
         "[Content_Types].xml":
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -1130,16 +1139,172 @@ def validate_walmart(source, name):
 
 
 def report_name(result):
+    if result.get("region"):
+        return f"{result['stem']} - {result['region']} Error Report.xlsx"
     return f"{result['stem']} - Error Report.xlsx"
 
 
-VALIDATORS = {"walmart": validate_walmart}
+# ================================================================ eBay validator
+# Reports errors only; the masterfile is never changed. Rules come from the
+# "Ebay Sample for US, UK, DE, AU" file (grey cells = mandatory), with the corrections
+# confirmed by the Marketplace Masterfile team. Edit EBAY_COMMON / EBAY_REGIONS to change them.
+#   EBAY_ANY   = mandatory, any value accepted
+#   EBAY_BLANK = must be left blank
+#   any other text = mandatory and must be exactly that value
+#                    (capital letters and spaces at the start or end are ignored)
+
+EBAY_ANY = "Any value"
+EBAY_BLANK = "(blank)"
+
+EBAY_COMMON = (
+    [("SKU", EBAY_ANY), ("Title", EBAY_ANY)]
+    + [(f"Bullet {i}", EBAY_ANY) for i in range(1, 6)]
+    + [("Product Description", EBAY_ANY)]
+    + [(f"Picture URL {i}", EBAY_ANY) for i in range(1, 6)]
+    + [("MPN", EBAY_ANY), ("Brand", EBAY_ANY),
+       ("Attribute Name 1", "Brand"), ("Attribute Value 1", EBAY_ANY),
+       ("Condition", "New"),
+       ("Length", EBAY_ANY), ("Width", EBAY_ANY), ("Height", EBAY_ANY),
+       ("Total Ship To Home Quantity", "0"),
+       ("Category", EBAY_ANY), ("List Price", EBAY_ANY)]
+)
+# Attribute Name / Value 2-5: mandatory for eBay US only.
+EBAY_ATTRIBUTES_2_5 = [(f"Attribute {kind} {i}", EBAY_ANY) for i in range(2, 6) for kind in ("Name", "Value")]
+
+EBAY_REGIONS = {
+    "eBay US": [
+        ("Localized For", "en_US"), ("Measurement System", "ENGLISH"), ("Channel ID", "EBAY_US"),
+        ("Shipping Policy", "FBM Shipping"), ("Payment Policy", "iServe Payment Policy"),
+        ("Return Policy", "Returns"), ("Warehouse Location ID", "Default-EBAY_US"),
+        ("UPC", EBAY_ANY), ("EAN", EBAY_BLANK), ("Max Quantity Per Buyer", "10"),
+    ] + EBAY_ATTRIBUTES_2_5,
+    "eBay UK": [
+        ("Localized For", "en_GB"), ("Measurement System", "METRIC"), ("Channel ID", "EBAY_UK"),
+        ("Shipping Policy", "UK Postage"), ("Payment Policy", "eBay Managed Payments 2991cb2cb6eb000"),
+        ("Return Policy", "Returns Policy Standard"), ("Warehouse Location ID", "Default-EBAY_GB"),
+        ("UPC", EBAY_BLANK), ("EAN", EBAY_ANY), ("Max Quantity Per Buyer", EBAY_BLANK),
+    ],
+    "eBay DE": [
+        ("Localized For", "de_DE"), ("Measurement System", "METRIC"), ("Channel ID", "EBAY_DE"),
+        ("Shipping Policy", "Versandbedingungen"), ("Payment Policy", "eBay Managed Payments 30d42901a0ac000"),
+        ("Return Policy", "Ruecknahmebedingungen"), ("Warehouse Location ID", "Default-EBAY_DE"),
+        ("UPC", EBAY_BLANK), ("EAN", EBAY_ANY), ("Max Quantity Per Buyer", EBAY_BLANK),
+    ],
+    "eBay AU": [
+        ("Localized For", "en_AU"), ("Measurement System", "METRIC"), ("Channel ID", "EBAY_AU"),
+        ("Shipping Policy", "Shipping Copy"), ("Payment Policy", "eBay Managed Payments 3171f5fba184000"),
+        ("Return Policy", "eBay returns"), ("Warehouse Location ID", "Default-EBAY_AU"),
+        ("UPC", EBAY_BLANK), ("EAN", EBAY_ANY), ("Max Quantity Per Buyer", EBAY_BLANK),
+    ],
+}
+EBAY_RULES = {region: EBAY_COMMON + specific for region, specific in EBAY_REGIONS.items()}
+
+EBAY_COLUMNS = ["Row", "SKU", "Column", "Current Value", "Expected Value", "Error"]
+EBAY_WIDTHS = [7, 26, 40, 40, 40, 30]
+EBAY_HEADER_SEARCH_ROWS = 30
+
+
+def _ebay_error(row, sku, column, value, expected, error):
+    return {"Row": row, "SKU": sku, "Column": column, "Current Value": value,
+            "Expected Value": expected, "Error": error}
+
+
+def _find_ebay_sheet(z, paths, sst):
+    """The first sheet with a 'SKU' header in its top rows: (sheet name, cells, header row, SKU column)."""
+    for sheet, path in paths.items():
+        cells = {r: c for r, _, c in read_rows(z.read(path).decode("utf-8"), sst)}
+        for r in sorted(cells)[:EBAY_HEADER_SEARCH_ROWS]:
+            for c in sorted(cells[r]):
+                if norm(cells[r][c]) == "sku":
+                    return sheet, cells, r, c
+    raise ValueError("no sheet has a 'SKU' column header; is this an eBay masterfile?")
+
+
+def validate_ebay(source, name, region):
+    """Validate one eBay masterfile against one region's rules (a key of EBAY_RULES).
+    Returns the same shape as validate_walmart, plus 'region'."""
+    if region not in EBAY_RULES:
+        raise ValueError(f"unknown eBay region '{region}' (choose one of: {', '.join(EBAY_RULES)})")
+    errors, notes = [], []
+    with zipfile.ZipFile(source) as z:
+        paths = sheet_paths(z)
+        sheet, cells, header_row, sku_col = _find_ebay_sheet(z, paths, shared_strings(z))
+    if len(paths) > 1:
+        notes.append(f"The workbook has {len(paths)} sheets; the sheet '{sheet}' was checked.")
+
+    labels = cells[header_row]
+    by_label = {}
+    for c in sorted(labels):
+        by_label.setdefault(norm(labels[c]), c)
+
+    checks = []
+    for label, expected in EBAY_RULES[region]:
+        c = by_label.get(norm(label))
+        if c is None:
+            if expected != EBAY_BLANK:          # a column that must be blank may simply be absent
+                errors.append(_ebay_error("", "", label, "", expected, "Column not found"))
+            continue
+        checks.append((c, expected))
+    checks.sort()
+    file_level = len(errors)
+
+    sku_rows = [r for r in sorted(cells) if r > header_row and not is_blank(cells[r].get(sku_col))]
+    rows_with_errors = 0
+    for r in sku_rows:
+        row = cells[r]
+        sku = row[sku_col].strip()
+        before = len(errors)
+        for c, expected in checks:
+            value = row.get(c, "") or ""
+            column = f"{labels[c].strip()} ({num_to_col(c)})"
+            if expected == EBAY_BLANK:
+                if not is_blank(value):
+                    errors.append(_ebay_error(r, sku, column, value, expected, "Must be blank"))
+            elif is_blank(value):
+                errors.append(_ebay_error(r, sku, column, value, expected, "Must be filled in"))
+            elif expected != EBAY_ANY and value.strip().casefold() != expected.strip().casefold():
+                errors.append(_ebay_error(r, sku, column, value, expected, "Value does not match"))
+        if len(errors) > before:
+            rows_with_errors += 1
+
+    stem, _ = os.path.splitext(os.path.basename(name))
+    result = {
+        "kind": "validate",
+        "name": os.path.basename(name),
+        "stem": stem,
+        "region": region,
+        "skus_checked": len(sku_rows),
+        "skus_passed": len(sku_rows) - rows_with_errors,
+        "skus_with_errors": rows_with_errors,
+        "total_errors": len(errors),
+        "file_level_errors": file_level,
+        "errors": errors,
+        "notes": notes,
+    }
+    summary_rows = [["Masterfile", result["name"]],
+                    ["Region", region],
+                    ["SKUs checked", result["skus_checked"]],
+                    ["SKUs passed", result["skus_passed"]],
+                    ["SKUs with errors", result["skus_with_errors"]],
+                    ["Total errors", result["total_errors"]]]
+    if file_level:
+        summary_rows.append(["of which column not found", file_level])
+    summary_rows += [["Note", n] for n in notes]
+    result["report_xlsx"] = report_xlsx(summary_rows, errors, EBAY_COLUMNS, EBAY_WIDTHS)
+    return result
+
+
+VALIDATORS = {"walmart": validate_walmart, "ebay": validate_ebay}
+EBAY_CLI_REGIONS = {r.split()[-1].lower(): r for r in EBAY_RULES}     # "us" -> "eBay US"
 
 
 # ------------------------------------------------------------ command line
 
 def validate_file(path, args):
-    result = VALIDATORS[args.marketplace](path, path)
+    if args.marketplace == "ebay":
+        result = validate_ebay(path, path, EBAY_CLI_REGIONS[args.region])
+    else:
+        result = VALIDATORS[args.marketplace](path, path)
     os.makedirs(args.out_dir, exist_ok=True)
     out = os.path.join(args.out_dir, report_name(result))
     if os.path.abspath(out) == os.path.abspath(path):
@@ -1147,13 +1312,16 @@ def validate_file(path, args):
     with open(out, "wb") as f:
         f.write(result["report_xlsx"])
 
-    print(path)
+    print(path + (f"  ({result['region']})" if result.get("region") else ""))
     print(f"  SKUs checked: {result['skus_checked']}  passed: {result['skus_passed']}  "
           f"with errors: {result['skus_with_errors']}  total errors: {result['total_errors']}")
     for note in result["notes"]:
         print(f"  Note: {note}")
     for e in result["errors"][:args.top]:
-        print(f"    {e['Tab']} row {e['Row']} {e['SKU']}: {e['Column']} - {e['Error']} [{e['Rule']}]")
+        if "Rule" in e:
+            print(f"    {e['Tab']} row {e['Row']} {e['SKU']}: {e['Column']} - {e['Error']} [{e['Rule']}]")
+        else:
+            print(f"    row {e['Row']} {e['SKU']}: {e['Column']} - {e['Error']} (expected: {e['Expected Value']})")
     print(f"  Saved {out}")
     return result["skus_checked"], result["skus_passed"], result["skus_with_errors"]
 
@@ -1185,10 +1353,13 @@ def split_file(path, args):
 def main():
     parser = argparse.ArgumentParser(description="Split masterfiles into Complete and Incomplete SKUs "
                                                  "using the template's mandatory (red) fields, or "
-                                                 "validate Walmart masterfiles (--marketplace walmart).")
+                                                 "validate Walmart / eBay masterfiles (--marketplace walmart, "
+                                                 "--marketplace ebay --region us|uk|de|au).")
     parser.add_argument("files", nargs="*", help="masterfile .xlsx paths")
     parser.add_argument("-m", "--marketplace", choices=sorted(list(SPLITTERS) + list(VALIDATORS)),
                         default="mirakl", help="which template rules to use (default: mirakl)")
+    parser.add_argument("-r", "--region", choices=sorted(EBAY_CLI_REGIONS),
+                        help="eBay region (required with --marketplace ebay)")
     parser.add_argument("-l", "--list-file", help="text file with one masterfile path per line")
     parser.add_argument("-o", "--out-dir", default="split_output", help="output folder (default: split_output)")
     parser.add_argument("--top", type=int, default=10,
@@ -1201,6 +1372,8 @@ def main():
             targets += [ln.strip().strip('"') for ln in f if ln.strip() and not ln.startswith("#")]
     if not targets:
         parser.error("provide at least one masterfile or --list-file")
+    if args.marketplace == "ebay" and not args.region:
+        parser.error("--marketplace ebay needs --region (us, uk, de or au)")
 
     validating = args.marketplace in VALIDATORS
     run = validate_file if validating else split_file

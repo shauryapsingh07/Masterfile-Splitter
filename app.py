@@ -9,8 +9,23 @@ import zipfile
 
 import streamlit as st
 
-from split_masterfile import (TARGET_RULES, output_names, report_name, split_target, split_workbook,
-                              validate_walmart)
+from split_masterfile import (EBAY_ANY, EBAY_BLANK, EBAY_RULES, TARGET_RULES, output_names, report_name,
+                              split_target, split_workbook, validate_ebay, validate_walmart)
+
+
+def ebay_rules_text(region):
+    """The selected eBay region's rules, as shown above the uploader."""
+    rules = EBAY_RULES[region]
+    any_value = [label for label, expected in rules if expected == EBAY_ANY]
+    fixed = [(label, expected) for label, expected in rules if expected not in (EBAY_ANY, EBAY_BLANK)]
+    blank = [label for label, expected in rules if expected == EBAY_BLANK]
+    text = (f"Every SKU row is checked against the **{region}** rules and every problem is listed:\n"
+            "- **Mandatory (any value):** " + ", ".join(any_value) + "\n"
+            "- **Mandatory, must be exactly:** " + "; ".join(f'{label} = "{value}"' for label, value in fixed) + "\n")
+    if blank:
+        text += "- **Must be blank:** " + ", ".join(blank) + "\n"
+    return text + ("\nFixed values ignore capital letters and spaces at the start or end. "
+                   "Cells holding only spaces count as blank. Values are never changed or guessed.")
 
 st.set_page_config(page_title="Masterfile Splitter", page_icon="📑", layout="wide")
 
@@ -38,9 +53,17 @@ MARKETPLACES = {
                            for trigger, value, needed in TARGET_RULES["conditional"])
                  + "\nValues are never changed, and any non-blank entry counts as filled.",
     },
+    "eBay": {
+        "splitter": validate_ebay,
+        "kind": "validate",
+        "regions": list(EBAY_RULES),     # shows the Region dropdown; each region has its own rules
+        "note": "eBay masterfiles (US, UK, DE, AU). Pick the region, then upload; columns are found by header "
+                "name and the file is not changed.",
+    },
     "Walmart US": {
         "splitter": validate_walmart,
         "kind": "validate",
+        "label": "Walmart",
         "note": "Walmart US masterfiles (tabs 'Product Content And Site Exp' and, if present, "
                 "'Trade Item Configurations'). Checks the file and reports every error; the file is not changed.",
         "rules": "Every SKU row is checked and every problem is listed:\n"
@@ -70,8 +93,11 @@ MARKETPLACES = {k: MARKETPLACES[k] for k in _ORDER}   # dropdown order
 
 
 @st.cache_data(show_spinner=False, max_entries=20)
-def run_split(marketplace: str, data: bytes, name: str):
-    return MARKETPLACES[marketplace]["splitter"](io.BytesIO(data), name)
+def run_split(marketplace: str, data: bytes, name: str, region: str = ""):
+    splitter = MARKETPLACES[marketplace]["splitter"]
+    if region:
+        return splitter(io.BytesIO(data), name, region)
+    return splitter(io.BytesIO(data), name)
 
 
 st.title("Masterfile Splitter")
@@ -83,10 +109,21 @@ if config["splitter"] is None:
     st.warning(f"The splitting logic for **{marketplace}** hasn't been built yet.")
     st.stop()
 
-st.markdown("Upload one or more masterfiles. " + config["rules"])
+# Region dropdown: only for marketplaces that have regions (eBay). Nothing runs until one is picked.
+region = ""
+if config.get("regions"):
+    region = st.selectbox("Region", config["regions"], index=None, placeholder="Select a region",
+                          key=f"region-{marketplace}")
+    if region is None:
+        st.info("Select a region to start.")
+        st.stop()
 
+rules_text = ebay_rules_text(region) if region else config["rules"]
+st.markdown("Upload one or more masterfiles. " + rules_text)
+
+# The uploader's key includes the marketplace and region, so changing either clears the files and results.
 files = st.file_uploader("Masterfiles (.xlsx)", type=["xlsx", "xlsm"], accept_multiple_files=True,
-                         key=f"files-{marketplace}")
+                         key=f"files-{marketplace}-{region}")
 
 VALIDATOR = config.get("kind") == "validate"
 
@@ -99,7 +136,7 @@ results = []
 for f in files:
     with st.spinner(f"{'Checking' if VALIDATOR else 'Splitting'} {f.name} ..."):
         try:
-            results.append(run_split(marketplace, f.getvalue(), f.name))
+            results.append(run_split(marketplace, f.getvalue(), f.name, region))
         except Exception as e:  # show the problem, keep going with the other files
             st.error(f"**{f.name}** could not be {'checked' if VALIDATOR else 'split'}: {e}")
 
@@ -132,6 +169,8 @@ if VALIDATOR:
     for res in results:
         st.divider()
         st.subheader(res["name"])
+        if res.get("region"):
+            st.caption(f"Region: **{res['region']}**")
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("SKUs checked", f"{res['skus_checked']:,}")
         c2.metric("SKUs passed", f"{res['skus_passed']:,}")
@@ -145,10 +184,11 @@ if VALIDATOR:
         st.download_button("Error report (.xlsx)", res["report_xlsx"], file_name=report_name(res),
                            mime=XLSX_MIME, key=f"r-{res['name']}")
         if res["errors"]:
-            table = [{**e, "Row": str(e["Row"]), "Current Value": str(e["Current Value"])} for e in res["errors"]]
+            text_cols = ("Row", "Current Value", "Expected Value")
+            table = [{k: (str(v) if k in text_cols else v) for k, v in e.items()} for e in res["errors"]]
             st.dataframe(table, hide_index=True, use_container_width=True)
         else:
-            st.success("No errors: every SKU meets all the Walmart rules.")
+            st.success(f"No errors: every SKU meets all the {res.get('region') or config.get('label', marketplace)} rules.")
     st.stop()
 
 for res in results:

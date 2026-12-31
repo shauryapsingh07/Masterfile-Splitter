@@ -1,6 +1,6 @@
 # Masterfile Splitter
 
-Splits a marketplace masterfile (.xlsx) into **Complete** and **Incomplete** SKUs (Mirakl, Target), or validates it and lists every error (Walmart US). It runs as a Streamlit web app (`app.py`) or from the command line (`split_masterfile.py`, which holds the splitters and the Walmart validator). The engine uses only the Python standard library.
+Splits a marketplace masterfile (.xlsx) into **Complete** and **Incomplete** SKUs (Mirakl, Target), or validates it and lists every error (Walmart US, eBay US/UK/DE/AU). It runs as a Streamlit web app (`app.py`) or from the command line (`split_masterfile.py`, which holds the splitters and the Walmart validator). The engine uses only the Python standard library.
 
 ## Marketplaces
 
@@ -11,7 +11,8 @@ The app opens with a **Marketplace** dropdown. Each marketplace has its own spli
 | Mirakl (e.g. Tesco UK, Macy's) | Built, see "How it decides (Mirakl)" |
 | Target | Built, see "How it decides (Target)" |
 | Walmart US | Built as a validator, see "Walmart US validator" |
-| Bol, cDiscount, Zalando, Allegro, OTTO, eBay, TikTok, Noon, Walmart CA, Mercado Libre | In the dropdown, logic not built yet |
+| eBay (US, UK, DE, AU) | Built as a validator, see "eBay validator" |
+| Bol, cDiscount, Zalando, Allegro, OTTO, TikTok, Noon, Walmart CA, Mercado Libre | In the dropdown, logic not built yet |
 
 The marketplace list is at the top of `app.py`. To build one, write its splitter function and set it as that marketplace's `splitter` in `MARKETPLACES`. Until then the app shows "not built yet" for it.
 
@@ -43,6 +44,49 @@ The validator checks a Walmart masterfile and reports every error. It never chan
 - **Download:** the same report as `<name> - Error Report.xlsx`.
 
 The rule lists are in the "Walmart validator" section of `split_masterfile.py`.
+
+## eBay validator
+
+When **eBay** is chosen, a second **Region** dropdown appears: eBay US, eBay UK, eBay DE or eBay AU. Nothing runs until a region is picked. Changing the marketplace or the region clears the uploaded files and results. Only the selected region's rules are applied, and the file is never changed.
+
+- **How it reads the file:** columns are found by header name. The header row is the first row (within the top 30) that has a "SKU" column, on the first sheet that has one.
+- **Which rows:** only rows below the header that contain a SKU.
+- **Blank cells:** a cell holding only spaces counts as blank.
+- **Fixed values:** capital letters and spaces at the start or end are ignored, so " new " matches "New".
+
+**Mandatory in every region (any value):** SKU, Title, Bullet 1–5, Product Description, Picture URL 1–5, MPN, Brand, Attribute Value 1, Length, Width, Height, Category, List Price.
+
+**Mandatory with a fixed value:**
+
+| Column | eBay US | eBay UK | eBay DE | eBay AU |
+|---|---|---|---|---|
+| Localized For | en_US | en_GB | de_DE | en_AU |
+| Attribute Name 1 | Brand | Brand | Brand | Brand |
+| Condition | New | New | New | New |
+| Measurement System | ENGLISH | METRIC | METRIC | METRIC |
+| Total Ship To Home Quantity | 0 | 0 | 0 | 0 |
+| Channel ID | EBAY_US | EBAY_UK | EBAY_DE | EBAY_AU |
+| Shipping Policy | FBM Shipping | UK Postage | Versandbedingungen | Shipping Copy |
+| Payment Policy | iServe Payment Policy | eBay Managed Payments 2991cb2cb6eb000 | eBay Managed Payments 30d42901a0ac000 | eBay Managed Payments 3171f5fba184000 |
+| Return Policy | Returns | Returns Policy Standard | Ruecknahmebedingungen | eBay returns |
+| Warehouse Location ID | Default-EBAY_US | Default-EBAY_GB | Default-EBAY_DE | Default-EBAY_AU |
+
+**Differences between regions:**
+
+| Column | eBay US | eBay UK, DE, AU |
+|---|---|---|
+| UPC | Mandatory | Must be blank |
+| EAN | Must be blank | Mandatory |
+| Max Quantity Per Buyer | Mandatory, must be 10 | Must be blank |
+| Attribute Name / Value 2–5 | Mandatory | Optional |
+
+Every other column is optional.
+
+**Errors reported:** "Must be filled in", "Value does not match", "Must be blank", and "Column not found" for a mandatory column missing from the file. A column that must be blank may be absent.
+
+**Output:** a summary (region, SKUs checked, SKUs passed, SKUs with errors, total errors), an error table (Row, SKU, Column, Current Value, Expected Value, Error), and the same report as `<name> - <region> Error Report.xlsx`.
+
+The rules are in `EBAY_COMMON` and `EBAY_REGIONS` in the "eBay validator" section of `split_masterfile.py`.
 
 ## How it decides (Target)
 
@@ -99,12 +143,14 @@ python split_masterfile.py "Tesco UK All Catalog.xlsx" "Macy's All Catalog.xlsx"
 python split_masterfile.py --marketplace target "Item Type Template Dietary Supplements.xlsx"
 python split_masterfile.py -l files.txt
 python split_masterfile.py --marketplace walmart "Walmart-Full-Swanson-22 SKUs-Updated.xlsx" -o reports
+python split_masterfile.py --marketplace ebay --region uk "eBay UK masterfile.xlsx" -o reports
 ```
 
 | Option | Description |
 |---|---|
 | `files` | One or more masterfile paths |
-| `-m`, `--marketplace` | `mirakl` (default), `target` or `walmart` (validator: writes `<name> - Error Report.xlsx`) |
+| `-m`, `--marketplace` | `mirakl` (default), `target`, `walmart` or `ebay` (validators write an error report) |
+| `-r`, `--region` | eBay region: `us`, `uk`, `de` or `au` (required with `ebay`) |
 | `-l`, `--list-file` | Text file with one masterfile path per line (`#` lines ignored) |
 | `-o`, `--out-dir` | Output folder (default `split_output`) |
 | `--top` | How many top missing attributes, or errors for Walmart, to print (default 10) |
