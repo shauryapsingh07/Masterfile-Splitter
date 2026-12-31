@@ -4,10 +4,17 @@ Run locally:   streamlit run app.py
 Deploy:        push this folder to GitHub, then create an app on Streamlit Community Cloud
                with app.py as the main file.
 """
+import importlib
 import io
 import zipfile
 
 import streamlit as st
+
+import split_masterfile
+
+# Streamlit reruns app.py after a GitHub upload but can keep the old split_masterfile in memory,
+# which breaks the import below until the app is rebooted. Reloading it every run avoids that.
+importlib.reload(split_masterfile)
 
 from split_masterfile import (EBAY_ANY, EBAY_BLANK, EBAY_RULES, NOON_MANDATORY, TARGET_RULES, YELLOW_RGB,
                               output_names, report_name, split_target, split_workbook, validate_ebay,
